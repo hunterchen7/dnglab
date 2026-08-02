@@ -55,8 +55,7 @@ impl Demosaic<f32, 3> for PPGDemosaic {
     // Now interpolate the missing channels
     interpolate_borders(&mut rgb, &cfa_roi);
     interpolate_green(&mut rgb, &cfa_roi);
-    interpolate_rb_at_green(&mut rgb, &cfa_roi);
-    interpolate_rb_at_non_green(&mut rgb, &cfa_roi);
+    interpolate_rb(&mut rgb, &cfa_roi);
 
     log::debug!("PPG total debayer time: {:.5}s", now.elapsed().as_secs_f32());
     rgb
@@ -169,9 +168,19 @@ fn interpolate_green(img: &mut RgbF32, shifted: &CFA) {
   });
 }
 
-/// PPG Demosaic: Interpolate R/B channel at G channels
+
+/// PPG Demosaic: Interpolate the remaining R/B channels in one pass.
+///
+/// Fuses the former `interpolate_rb_at_green` and
+/// `interpolate_rb_at_non_green` traversals. Both stages read only original
+/// Bayer samples plus the green plane completed by `interpolate_green`:
+/// at-green writes touch the horizontal/vertical channels of green pixels,
+/// which the non-green stage never reads, and non-green writes touch the
+/// opposite color of non-green pixels, which the at-green stage never reads.
+/// Per-pixel arithmetic and operand order are unchanged, so output is
+/// bit-identical while one full-frame traversal disappears.
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
-fn interpolate_rb_at_green(img: &mut RgbF32, shifted: &CFA) {
+fn interpolate_rb(img: &mut RgbF32, shifted: &CFA) {
   let w = img.width;
   let h = img.height;
 
@@ -201,25 +210,7 @@ fn interpolate_rb_at_green(img: &mut RgbF32, shifted: &CFA) {
 
         *unsafe { pixel.get_unchecked_mut(h_ch) } = hue_transit(g_w, g_x, g_e, *h_w, *h_e);
         *unsafe { pixel.get_unchecked_mut(v_ch) } = hue_transit(g_n, g_x, g_s, *v_n, *v_s);
-      }
-    }
-  });
-}
-
-/// PPG Demosaic: Interpolate R/B channel at non-G channels
-#[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
-fn interpolate_rb_at_non_green(img: &mut RgbF32, shifted: &CFA) {
-  let w = img.width;
-  let h = img.height;
-
-  // Secondary data pointer, so we can have a mutable subslice reference
-  // inside the par_* methods and a second immutable reference to the whole
-  // image. This is not possible in Rust without unsafe code.
-  let dataptr = img.data_ptr();
-
-  img.pixels_mut().par_chunks_exact_mut(w).enumerate().skip(3).take(h - 6).for_each(|(row, buf)| {
-    for (col, pixel) in buf.iter_mut().enumerate().skip(3).take(w - 6) {
-      if shifted.color_at(row, col) != CFA_COLOR_G {
+      } else {
         let x_ch = shifted.color_at(row, col); // current
         let y_ch = if x_ch == CFA_COLOR_R { CFA_COLOR_B } else { CFA_COLOR_R };
 
@@ -251,6 +242,8 @@ fn interpolate_rb_at_non_green(img: &mut RgbF32, shifted: &CFA) {
     }
   });
 }
+
+
 
 /// PPG helper procedure to calculate hue transit
 #[inline(always)]
