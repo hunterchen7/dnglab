@@ -484,7 +484,8 @@ impl<'a> ArwDecoder<'a> {
         format!("ARW LJPEG: trying to decode {} tiles from {} offsets", coltiles * rowtiles, offsets.count()),
       ));
     }
-    let buffer = file.as_vec()?;
+    // Borrow the mapped file instead of copying ~36 MB per decode.
+    let buffer = file.buf();
 
     if cpp == 3 {
       let mut image = decode_threaded_multiline(
@@ -525,6 +526,63 @@ impl<'a> ArwDecoder<'a> {
       ycbcr_to_rgb(&mut image.data);
       Ok(image)
     } else if cpp == 1 {
+      // Every tile is an independent LJPEG92 stream (own SOI/DHT/SOS) that
+      // writes a disjoint output rectangle, so the mosaic can decode per
+      // tile — 140 rayon units at 33 MP instead of 10 row-strips — which
+      // keeps asymmetric performance/efficiency cores busy to the end and
+      // load-balances entropy-density variation between tiles. The direct
+      // rectangle writes assume the standard 512x512 tile grid dividing the
+      // frame exactly; any other geometry keeps the strip path below.
+      let tile_aligned = twidth == 512 && tlength == 512 && width % twidth == 0 && height % tlength == 0;
+      if tile_aligned && !dummy {
+        use rayon::prelude::*;
+        let mut out = crate::alloc_image_plain!(width, height, dummy);
+        // A wrapper so disjoint per-tile output rectangles can be written
+        // through one shared base pointer from the parallel iterator.
+        struct OutPtr(*mut u16);
+        unsafe impl Sync for OutPtr {}
+        let outptr = OutPtr(out.data.as_mut_ptr());
+        (0..rowtiles * coltiles)
+          .into_par_iter()
+          .map(|tile| {
+            let row = tile / coltiles;
+            let col = tile % coltiles;
+            let offset = offsets.force_usize(tile);
+            let src = &buffer[offset..];
+            let decompressor = LjpegDecompressor::new(src)?;
+            let cpp = 4;
+            let w = 256;
+            let h = 256;
+            let mut data = vec![0; h * w * cpp];
+            decompressor.decode(&mut data, 0, w * cpp, w * cpp, h, dummy)?;
+            let base_row = row * tlength;
+            let _ = &outptr;
+            for (li, line) in data.chunks_exact(1024).enumerate() {
+              // Unpack chunks of RGGB pixel data into two output lines so the
+              // first line is RGRGRG and the second one is GBGBGB.
+              let orow0 = base_row + li * 2;
+              let orow1 = orow0 + 1;
+              // SAFETY: the alignment guard proves every write lands inside
+              // this tile's private rectangle: orow1 <= base_row + 511 <
+              // height and col*512 + 511 < width, and distinct tiles cover
+              // disjoint rectangles, so no two rayon tasks alias.
+              unsafe {
+                let p0 = outptr.0.add(orow0 * width + col * twidth);
+                let p1 = outptr.0.add(orow1 * width + col * twidth);
+                for (i, chunk) in line.chunks_exact(4).enumerate() {
+                  *p0.add(i * 2) = chunk[0];
+                  *p0.add(i * 2 + 1) = chunk[1];
+                  *p1.add(i * 2) = chunk[2];
+                  *p1.add(i * 2 + 1) = chunk[3];
+                }
+              }
+            }
+            Ok(())
+          })
+          .collect::<std::result::Result<Vec<()>, String>>()
+          .map_err(RawlerError::DecoderFailed)?;
+        return Ok(out);
+      }
       decode_threaded_multiline(
         width,
         height,
@@ -585,8 +643,8 @@ impl<'a> ArwDecoder<'a> {
       let tag = fetch_tiff_tag!(priv_tiff, TiffCommonTag::SonyKey).get_data();
       LEu32(tag, 0)
     };
-    let buffer = file.as_vec()?;
-    let decrypted_buf = ArwDecoder::sony_decrypt(&buffer, sony_offset as usize, sony_length, sony_key)?;
+    let buffer = file.buf();
+    let decrypted_buf = ArwDecoder::sony_decrypt(buffer, sony_offset as usize, sony_length, sony_key)?;
 
     let decrypted_tiff = IFD::new(&mut Cursor::new(decrypted_buf), 0, 0, -(sony_offset as i32), Endian::Little, &[])?;
 
