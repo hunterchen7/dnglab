@@ -7,8 +7,8 @@ use std::{ops::Add, time::Instant};
 
 use crate::{
   cfa::{CFA, CFA_COLOR_B, CFA_COLOR_G, CFA_COLOR_R, PlaneColor},
-  imgop::Rect,
-  pixarray::{Color2D, PixF32, RgbF32},
+  imgop::{Dim2, Point, Rect},
+  pixarray::{Color2D, Color2DPtr, PixF32, RgbF32},
 };
 
 use super::Demosaic;
@@ -62,6 +62,225 @@ impl Demosaic<f32, 3> for PPGDemosaic {
   }
 }
 
+/// Contiguous demosaic of one sub-rectangle plus its location inside the
+/// returned buffer.
+///
+/// `rgb` holds the halo-padded working rectangle; only the `valid` rectangle
+/// carries pixels that are bit-identical to the same coordinates of a
+/// full-frame [`Demosaic::demosaic`] run.
+pub struct RegionDemosaic {
+  /// Halo-padded demosaic output.
+  pub rgb: Color2D<f32, 3>,
+  /// Target region in `rgb`-local coordinates.
+  pub valid: Rect,
+}
+
+/// Exact per-pixel dependency radius of the PPG passes (Chebyshev distance in
+/// mosaic pixels): interior green needs original samples at radius 2, and the
+/// fused R/B pass reads interior green values at radius 1, giving 3 total.
+/// Frame-band pixels only shrink that bound.
+const PPG_HALO: usize = 3;
+
+impl PPGDemosaic {
+  /// Demosaic only `region` (in `roi`-local coordinates), bit-identical to the
+  /// same rectangle of a full-frame [`Demosaic::demosaic`] run over `roi`.
+  ///
+  /// Every PPG pass is a pure per-pixel function of the original Bayer plane
+  /// with dependency radius at most [`PPG_HALO`], so extracting the region
+  /// dilated by that halo (clamped to the frame) and re-running the passes
+  /// with FRAME-GLOBAL border/interior classification reproduces the
+  /// full-frame result exactly:
+  /// - border pass over (region ⊕ 1) ∩ band, neighborhoods clamped to frame
+  ///   edges exactly as the full-frame pass clamps;
+  /// - green pass over (region ⊕ 1) ∩ interior;
+  /// - fused R/B pass over region ∩ interior.
+  ///
+  /// # Panics
+  ///
+  /// Panics for non-RGB CFA patterns, for a `roi` smaller than 6×6 (callers
+  /// must fall back to the monolithic path), and for an empty `region` or one
+  /// extending beyond `roi`.
+  pub fn demosaic_region(&self, pixels: &PixF32, cfa: &CFA, _colors: &PlaneColor, roi: Rect, region: Rect) -> RegionDemosaic {
+    if !cfa.is_rgb() {
+      panic!("CFA pattern '{}' is not a RGB pattern, can not demosaic with PPG", cfa);
+    }
+    assert!(roi.d.w >= 6 && roi.d.h >= 6, "region demosaic requires a roi of at least 6x6, got {:?}", roi.d);
+    assert!(!region.is_empty(), "region demosaic requires a non-empty region");
+    assert!(
+      region.p.x + region.d.w <= roi.d.w && region.p.y + region.d.h <= roi.d.h,
+      "region {:?} escapes roi {:?}",
+      region,
+      roi
+    );
+
+    // Halo-padded working rectangle, clamped to the frame (roi-local coords).
+    let lo = Point::new(region.p.x.saturating_sub(PPG_HALO), region.p.y.saturating_sub(PPG_HALO));
+    let hi = Point::new(
+      (region.p.x + region.d.w + PPG_HALO).min(roi.d.w),
+      (region.p.y + region.d.h + PPG_HALO).min(roi.d.h),
+    );
+    let sensor_rect = Rect::new(Point::new(roi.p.x + lo.x, roi.p.y + lo.y), Dim2::new(hi.x - lo.x, hi.y - lo.y));
+    let mut rgb = super::expand_bayer_rgb(pixels.pixels(), pixels.dim(), cfa, sensor_rect);
+    // Composed shift: local (r, c) classifies exactly like frame-global
+    // (lo.y + r, lo.x + c) under the full-frame pass's shifted CFA.
+    let cfa_local = cfa.shift(sensor_rect.p.x, sensor_rect.p.y);
+
+    // Region dilated by one, clamped to the frame: green (and band) values
+    // needed by the fused R/B pass at radius 1.
+    let target_lo = Point::new(region.p.x.saturating_sub(1), region.p.y.saturating_sub(1));
+    let target_hi = Point::new((region.p.x + region.d.w + 1).min(roi.d.w), (region.p.y + region.d.h + 1).min(roi.d.h));
+
+    interpolate_borders_region(&mut rgb, &cfa_local, roi.d, lo, target_lo, target_hi);
+    interpolate_green_region(&mut rgb, &cfa_local, roi.d, lo, target_lo, target_hi);
+    interpolate_rb_region(&mut rgb, &cfa_local, roi.d, lo, region);
+
+    RegionDemosaic {
+      rgb,
+      valid: Rect::new(Point::new(region.p.x - lo.x, region.p.y - lo.y), region.d),
+    }
+  }
+}
+
+/// Per-pixel body of [`interpolate_borders`]: bilinear interpolation of the
+/// two missing channels from the 3×3 neighborhood clamped to FRAME edges.
+///
+/// `offset` is the buffer origin in frame coordinates and `frame` the frame
+/// dimensions. Full-frame callers pass a zero offset and the buffer's own
+/// dimensions, which reproduces the historical clamping bit for bit; region
+/// callers must guarantee that the frame-clamped neighborhood lies inside the
+/// buffer (the halo extraction does).
+#[inline(always)]
+fn border_pixel_kernel(input: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, row: usize, col: usize) {
+  let frame_row = offset.y + row;
+  let frame_col = offset.x + col;
+  // Store the pixel sum and count for each RGB channel (R=0, G=1, B=2)
+  let mut sum = [(0.0, 0_usize); 3];
+  // We iterate around the current pixel, 8+1 pixels total in ideal cases (less on edges)
+  for y in frame_row.saturating_sub(1)..=frame_row.add(1) {
+    for x in frame_col.saturating_sub(1)..=frame_col.add(1) {
+      // We have ensured that the target is not out of range for north and west, let's check for east and south.
+      if y < frame.h && x < frame.w {
+        let (local_y, local_x) = (y - offset.y, x - offset.x);
+        let ch = shifted.color_at(local_y, local_x);
+        sum[ch].0 += input.at(local_y, local_x)[ch];
+        sum[ch].1 += 1;
+      }
+    }
+  }
+  // Now we have collected all surrounding pixels, let's interpolate missing 2 channels
+  let ch = shifted.color_at(row, col);
+  for (color, p) in input.at_mut(row, col).iter_mut().enumerate() {
+    // Check if the color is one of the missing 2 channels (ch is the known on)
+    if color != ch && sum[color].1 > 0 {
+      *p = sum[color].0 / sum[color].1 as f32; // Bilinear interpolation
+    }
+  }
+}
+
+/// Per-pixel body of [`interpolate_green`] for a non-green pixel: gradient
+/// selection over original cross samples. Reads only original Bayer values,
+/// never another pass's output.
+#[inline(always)]
+fn green_pixel_kernel(dataptr: &Color2DPtr<f32, 3>, row: usize, col: usize, ch: usize, pixel: &mut [f32; 3]) {
+  let x = pixel[ch];
+  let n_1 = unsafe { dataptr.at(row - 1, col)[CFA_COLOR_G] };
+  let n_2 = unsafe { dataptr.at(row - 2, col)[ch] };
+  let e_1 = unsafe { dataptr.at(row, col + 1)[CFA_COLOR_G] };
+  let e_2 = unsafe { dataptr.at(row, col + 2)[ch] };
+  let s_1 = unsafe { dataptr.at(row + 1, col)[CFA_COLOR_G] };
+  let s_2 = unsafe { dataptr.at(row + 2, col)[ch] };
+  let w_1 = unsafe { dataptr.at(row, col - 1)[CFA_COLOR_G] };
+  let w_2 = unsafe { dataptr.at(row, col - 2)[ch] };
+
+  // Calculate the gradients for each direction.
+  let n = (x - n_2).abs() * 2.0 + (n_1 - s_1);
+  let e = (x - e_2).abs() * 2.0 + (w_1 - e_1);
+  let w = (x - w_2).abs() * 2.0 + (w_1 - e_1);
+  let s = (x - s_2).abs() * 2.0 + (n_1 - s_1);
+
+  // Find the minimum value of the gradients.
+  let mut min = n;
+  if e < min {
+    min = e
+  };
+  if w < min {
+    min = w
+  };
+  if s < min {
+    min = s
+  };
+
+  // The minimum gradient wins.
+  let p_green = if min == n {
+    (n_1 * 3.0 + s_1 + x - n_2) / 4.0
+  } else if min == e {
+    (e_1 * 3.0 + w_1 + x - e_2) / 4.0
+  } else if min == w {
+    (w_1 * 3.0 + e_1 + x - w_2) / 4.0
+  } else {
+    (s_1 * 3.0 + n_1 + x - s_2) / 4.0
+  };
+  pixel[CFA_COLOR_G] = p_green;
+}
+
+/// Per-pixel body of the fused R/B pass at a green pixel: hue transit along
+/// each axis from original neighbor samples and the completed green plane.
+#[inline(always)]
+fn rb_at_green_kernel(dataptr: &Color2DPtr<f32, 3>, shifted: &CFA, row: usize, col: usize, pixel: &mut [f32; 3]) {
+  let h_ch = shifted.color_at(row, col + 1); // horizontal corresponding channel
+  let v_ch = shifted.color_at(row + 1, col); // vertical corresponding channel
+
+  // Green samples in all directions
+  let g_x = pixel[CFA_COLOR_G];
+  let g_w = unsafe { dataptr.at(row, col - 1)[CFA_COLOR_G] };
+  let g_e = unsafe { dataptr.at(row, col + 1)[CFA_COLOR_G] };
+  let g_n = unsafe { dataptr.at(row - 1, col)[CFA_COLOR_G] };
+  let g_s = unsafe { dataptr.at(row + 1, col)[CFA_COLOR_G] };
+  // Horizontal samples for channel (R or B)
+  let h_w = unsafe { dataptr.at(row, col - 1).get_unchecked(h_ch) };
+  let h_e = unsafe { dataptr.at(row, col + 1).get_unchecked(h_ch) };
+  // Vertial samples for channel (R or B)
+  let v_n = unsafe { dataptr.at(row - 1, col).get_unchecked(v_ch) };
+  let v_s = unsafe { dataptr.at(row + 1, col).get_unchecked(v_ch) };
+
+  *unsafe { pixel.get_unchecked_mut(h_ch) } = hue_transit(g_w, g_x, g_e, *h_w, *h_e);
+  *unsafe { pixel.get_unchecked_mut(v_ch) } = hue_transit(g_n, g_x, g_s, *v_n, *v_s);
+}
+
+/// Per-pixel body of the fused R/B pass at a non-green pixel: diagonal
+/// gradient selection. The `(g_nw_1 + g_center).abs()` term reproduces
+/// upstream rawler verbatim (plus, not minus) — changing it changes output.
+#[inline(always)]
+fn rb_at_nongreen_kernel(dataptr: &Color2DPtr<f32, 3>, shifted: &CFA, row: usize, col: usize, pixel: &mut [f32; 3]) {
+  let x_ch = shifted.color_at(row, col); // current
+  let y_ch = if x_ch == CFA_COLOR_R { CFA_COLOR_B } else { CFA_COLOR_R };
+
+  let y_ne_1 = unsafe { dataptr.at(row - 1, col + 1)[y_ch] };
+  let y_sw_1 = unsafe { dataptr.at(row + 1, col - 1)[y_ch] };
+  let x_ne_2 = unsafe { dataptr.at(row - 2, col + 2)[x_ch] };
+  let x_center = pixel[x_ch];
+  let x_sw_2 = unsafe { dataptr.at(row + 2, col - 2)[x_ch] };
+  let g_ne_1 = unsafe { dataptr.at(row - 1, col + 1)[CFA_COLOR_G] };
+  let g_center = pixel[CFA_COLOR_G];
+  let g_sw_1 = unsafe { dataptr.at(row + 1, col - 1)[CFA_COLOR_G] };
+  let y_nw_1 = unsafe { dataptr.at(row - 1, col - 1)[y_ch] };
+  let y_se_1 = unsafe { dataptr.at(row + 1, col + 1)[y_ch] };
+  let x_nw_2 = unsafe { dataptr.at(row - 2, col - 2)[x_ch] };
+  let x_se_2 = unsafe { dataptr.at(row + 2, col + 2)[x_ch] };
+  let g_nw_1 = unsafe { dataptr.at(row - 1, col - 1)[CFA_COLOR_G] };
+  let g_se_1 = unsafe { dataptr.at(row + 1, col + 1)[CFA_COLOR_G] };
+
+  let ne = (y_ne_1 - y_sw_1).abs() + (x_ne_2 - x_center).abs() + (x_center - x_sw_2).abs() + (g_ne_1 - g_center).abs() + (g_center - g_sw_1).abs();
+
+  let nw = (y_nw_1 - y_se_1).abs() + (x_nw_2 - x_center).abs() + (x_center - x_se_2).abs() + (g_nw_1 + g_center).abs() + (g_center - g_se_1).abs();
+
+  pixel[y_ch] = if ne < nw {
+    hue_transit(g_ne_1, g_center, g_sw_1, y_ne_1, y_sw_1)
+  } else {
+    hue_transit(g_nw_1, g_center, g_se_1, y_nw_1, y_se_1)
+  };
+}
+
 /// PPG Demosaic: Interpolate borders
 /// We take 3 pixels on each border and interpolate by bilinear interpolation.
 /// Bilinear interpolation is done by `(x1 + x2 + x3 + x4) / 4` or a
@@ -74,6 +293,7 @@ impl Demosaic<f32, 3> for PPGDemosaic {
 fn interpolate_borders(input: &mut RgbF32, shifted: &CFA) {
   let w = input.width;
   let h = input.height;
+  let frame = Dim2::new(w, h);
   // Iterate over all rows
   for row in 0..h {
     let mut col = 0;
@@ -82,28 +302,25 @@ fn interpolate_borders(input: &mut RgbF32, shifted: &CFA) {
       if col == 3 && row >= 3 && row < h - 3 {
         col = w - 3 // go to right border
       }
-      // Store the pixel sum and count for each RGB channel (R=0, G=1, B=2)
-      let mut sum = [(0.0, 0_usize); 3];
-      // We iterate around the current pixel, 8+1 pixels total in ideal cases (less on edges)
-      for y in row.saturating_sub(1)..=row.add(1) {
-        for x in col.saturating_sub(1)..=col.add(1) {
-          // We have ensured that the target is not out of range for north and west, let's check for east and south.
-          if y < h && x < w {
-            let ch = shifted.color_at(y, x);
-            sum[ch].0 += input.at(y, x)[ch];
-            sum[ch].1 += 1;
-          }
-        }
-      }
-      // Now we have collected all surrounding pixels, let's interpolate missing 2 channels
-      let ch = shifted.color_at(row, col);
-      for (color, p) in input.at_mut(row, col).iter_mut().enumerate() {
-        // Check if the color is one of the missing 2 channels (ch is the known on)
-        if color != ch && sum[color].1 > 0 {
-          *p = sum[color].0 / sum[color].1 as f32; // Bilinear interpolation
-        }
-      }
+      border_pixel_kernel(input, shifted, frame, Point::zero(), row, col);
       col += 1;
+    }
+  }
+}
+
+/// Frame-band slice of [`interpolate_borders`] for a halo-padded region
+/// buffer whose origin sits at `offset` (frame coordinates). Processes the
+/// frame-global border band restricted to `[target_lo, target_hi)` (frame
+/// coordinates), with each neighborhood clamped to FRAME edges exactly like
+/// the full-frame pass.
+#[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
+fn interpolate_borders_region(input: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, target_lo: Point, target_hi: Point) {
+  for frame_row in target_lo.y..target_hi.y {
+    let row_in_band = frame_row < 3 || frame_row + 3 >= frame.h;
+    for frame_col in target_lo.x..target_hi.x {
+      if row_in_band || frame_col < 3 || frame_col + 3 >= frame.w {
+        border_pixel_kernel(input, shifted, frame, offset, frame_row - offset.y, frame_col - offset.x);
+      }
     }
   }
 }
@@ -124,50 +341,46 @@ fn interpolate_green(img: &mut RgbF32, shifted: &CFA) {
     for (col, pixel) in buf.iter_mut().enumerate().skip(3).take(w - 6) {
       if shifted.color_at(row, col) != CFA_COLOR_G {
         let ch = shifted.color_at(row, col); // It's R or B
-        let x = pixel[ch];
-        let n_1 = unsafe { dataptr.at(row - 1, col)[CFA_COLOR_G] };
-        let n_2 = unsafe { dataptr.at(row - 2, col)[ch] };
-        let e_1 = unsafe { dataptr.at(row, col + 1)[CFA_COLOR_G] };
-        let e_2 = unsafe { dataptr.at(row, col + 2)[ch] };
-        let s_1 = unsafe { dataptr.at(row + 1, col)[CFA_COLOR_G] };
-        let s_2 = unsafe { dataptr.at(row + 2, col)[ch] };
-        let w_1 = unsafe { dataptr.at(row, col - 1)[CFA_COLOR_G] };
-        let w_2 = unsafe { dataptr.at(row, col - 2)[ch] };
-
-        // Calculate the gradients for each direction.
-        let n = (x - n_2).abs() * 2.0 + (n_1 - s_1);
-        let e = (x - e_2).abs() * 2.0 + (w_1 - e_1);
-        let w = (x - w_2).abs() * 2.0 + (w_1 - e_1);
-        let s = (x - s_2).abs() * 2.0 + (n_1 - s_1);
-
-        // Find the minimum value of the gradients.
-        let mut min = n;
-        if e < min {
-          min = e
-        };
-        if w < min {
-          min = w
-        };
-        if s < min {
-          min = s
-        };
-
-        // The minimum gradient wins.
-        let p_green = if min == n {
-          (n_1 * 3.0 + s_1 + x - n_2) / 4.0
-        } else if min == e {
-          (e_1 * 3.0 + w_1 + x - e_2) / 4.0
-        } else if min == w {
-          (w_1 * 3.0 + e_1 + x - w_2) / 4.0
-        } else {
-          (s_1 * 3.0 + n_1 + x - s_2) / 4.0
-        };
-        pixel[CFA_COLOR_G] = p_green;
+        green_pixel_kernel(&dataptr, row, col, ch, pixel);
       }
     }
   });
 }
 
+/// Frame-interior slice of [`interpolate_green`] for a halo-padded region
+/// buffer whose origin sits at `offset`. Processes non-green pixels of
+/// `[target_lo, target_hi)` ∩ frame interior; the halo guarantees every
+/// radius-2 original read stays inside the buffer.
+#[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
+fn interpolate_green_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, target_lo: Point, target_hi: Point) {
+  let w = img.width;
+
+  // Frame-global interior classification: rows/cols in [3, frame - 3).
+  let row_first = target_lo.y.max(3);
+  let row_last = target_hi.y.min(frame.h - 3);
+  let col_first = target_lo.x.max(3);
+  let col_last = target_hi.x.min(frame.w - 3);
+  if row_first >= row_last || col_first >= col_last {
+    return;
+  }
+
+  let dataptr = img.data_ptr();
+
+  img
+    .pixels_mut()
+    .par_chunks_exact_mut(w)
+    .enumerate()
+    .skip(row_first - offset.y)
+    .take(row_last - row_first)
+    .for_each(|(row, buf)| {
+      for (col, pixel) in buf.iter_mut().enumerate().skip(col_first - offset.x).take(col_last - col_first) {
+        if shifted.color_at(row, col) != CFA_COLOR_G {
+          let ch = shifted.color_at(row, col); // It's R or B
+          green_pixel_kernel(&dataptr, row, col, ch, pixel);
+        }
+      }
+    });
+}
 
 /// PPG Demosaic: Interpolate the remaining R/B channels in one pass.
 ///
@@ -192,58 +405,49 @@ fn interpolate_rb(img: &mut RgbF32, shifted: &CFA) {
   img.pixels_mut().par_chunks_exact_mut(w).enumerate().skip(3).take(h - 6).for_each(|(row, buf)| {
     for (col, pixel) in buf.iter_mut().enumerate().skip(3).take(w - 6) {
       if shifted.color_at(row, col) == CFA_COLOR_G {
-        let h_ch = shifted.color_at(row, col + 1); // horizontal corresponding channel
-        let v_ch = shifted.color_at(row + 1, col); // vertical corresponding channel
-
-        // Green samples in all directions
-        let g_x = pixel[CFA_COLOR_G];
-        let g_w = unsafe { dataptr.at(row, col - 1)[CFA_COLOR_G] };
-        let g_e = unsafe { dataptr.at(row, col + 1)[CFA_COLOR_G] };
-        let g_n = unsafe { dataptr.at(row - 1, col)[CFA_COLOR_G] };
-        let g_s = unsafe { dataptr.at(row + 1, col)[CFA_COLOR_G] };
-        // Horizontal samples for channel (R or B)
-        let h_w = unsafe { dataptr.at(row, col - 1).get_unchecked(h_ch) };
-        let h_e = unsafe { dataptr.at(row, col + 1).get_unchecked(h_ch) };
-        // Vertial samples for channel (R or B)
-        let v_n = unsafe { dataptr.at(row - 1, col).get_unchecked(v_ch) };
-        let v_s = unsafe { dataptr.at(row + 1, col).get_unchecked(v_ch) };
-
-        *unsafe { pixel.get_unchecked_mut(h_ch) } = hue_transit(g_w, g_x, g_e, *h_w, *h_e);
-        *unsafe { pixel.get_unchecked_mut(v_ch) } = hue_transit(g_n, g_x, g_s, *v_n, *v_s);
+        rb_at_green_kernel(&dataptr, shifted, row, col, pixel);
       } else {
-        let x_ch = shifted.color_at(row, col); // current
-        let y_ch = if x_ch == CFA_COLOR_R { CFA_COLOR_B } else { CFA_COLOR_R };
-
-        let y_ne_1 = unsafe { dataptr.at(row - 1, col + 1)[y_ch] };
-        let y_sw_1 = unsafe { dataptr.at(row + 1, col - 1)[y_ch] };
-        let x_ne_2 = unsafe { dataptr.at(row - 2, col + 2)[x_ch] };
-        let x_center = pixel[x_ch];
-        let x_sw_2 = unsafe { dataptr.at(row + 2, col - 2)[x_ch] };
-        let g_ne_1 = unsafe { dataptr.at(row - 1, col + 1)[CFA_COLOR_G] };
-        let g_center = pixel[CFA_COLOR_G];
-        let g_sw_1 = unsafe { dataptr.at(row + 1, col - 1)[CFA_COLOR_G] };
-        let y_nw_1 = unsafe { dataptr.at(row - 1, col - 1)[y_ch] };
-        let y_se_1 = unsafe { dataptr.at(row + 1, col + 1)[y_ch] };
-        let x_nw_2 = unsafe { dataptr.at(row - 2, col - 2)[x_ch] };
-        let x_se_2 = unsafe { dataptr.at(row + 2, col + 2)[x_ch] };
-        let g_nw_1 = unsafe { dataptr.at(row - 1, col - 1)[CFA_COLOR_G] };
-        let g_se_1 = unsafe { dataptr.at(row + 1, col + 1)[CFA_COLOR_G] };
-
-        let ne = (y_ne_1 - y_sw_1).abs() + (x_ne_2 - x_center).abs() + (x_center - x_sw_2).abs() + (g_ne_1 - g_center).abs() + (g_center - g_sw_1).abs();
-
-        let nw = (y_nw_1 - y_se_1).abs() + (x_nw_2 - x_center).abs() + (x_center - x_se_2).abs() + (g_nw_1 + g_center).abs() + (g_center - g_se_1).abs();
-
-        pixel[y_ch] = if ne < nw {
-          hue_transit(g_ne_1, g_center, g_sw_1, y_ne_1, y_sw_1)
-        } else {
-          hue_transit(g_nw_1, g_center, g_se_1, y_nw_1, y_se_1)
-        };
+        rb_at_nongreen_kernel(&dataptr, shifted, row, col, pixel);
       }
     }
   });
 }
 
+/// Frame-interior slice of the fused R/B pass for a halo-padded region buffer
+/// whose origin sits at `offset`. Processes `region` (frame coordinates) ∩
+/// frame interior; radius-1 green reads land on values completed by the
+/// region border/green passes over region ⊕ 1.
+#[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
+fn interpolate_rb_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, region: Rect) {
+  let w = img.width;
 
+  // Frame-global interior classification: rows/cols in [3, frame - 3).
+  let row_first = region.p.y.max(3);
+  let row_last = (region.p.y + region.d.h).min(frame.h - 3);
+  let col_first = region.p.x.max(3);
+  let col_last = (region.p.x + region.d.w).min(frame.w - 3);
+  if row_first >= row_last || col_first >= col_last {
+    return;
+  }
+
+  let dataptr = img.data_ptr();
+
+  img
+    .pixels_mut()
+    .par_chunks_exact_mut(w)
+    .enumerate()
+    .skip(row_first - offset.y)
+    .take(row_last - row_first)
+    .for_each(|(row, buf)| {
+      for (col, pixel) in buf.iter_mut().enumerate().skip(col_first - offset.x).take(col_last - col_first) {
+        if shifted.color_at(row, col) == CFA_COLOR_G {
+          rb_at_green_kernel(&dataptr, shifted, row, col, pixel);
+        } else {
+          rb_at_nongreen_kernel(&dataptr, shifted, row, col, pixel);
+        }
+      }
+    });
+}
 
 /// PPG helper procedure to calculate hue transit
 #[inline(always)]
@@ -252,5 +456,173 @@ fn hue_transit(l1: f32, l2: f32, l3: f32, v1: f32, v3: f32) -> f32 {
     v1 + (v3 - v1) * (l2 - l1) / (l3 - l1)
   } else {
     (v1 + v3) / 2.0 + (l2 * 2.0 - l1 - l3) / 4.0
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Deterministic pseudo-random mosaic in [0, 1). A fixed LCG keeps the
+  /// fixture identical across runs, platforms, and refactors.
+  fn synthetic_mosaic(width: usize, height: usize) -> PixF32 {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let data = (0..width * height)
+      .map(|_| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((state >> 40) & 0xFFFF) as f32 / 65536.0
+      })
+      .collect();
+    PixF32::new_with(data, width, height)
+  }
+
+  fn fnv1a64(bytes: impl Iterator<Item = u8>) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in bytes {
+      hash ^= u64::from(byte);
+      hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+  }
+
+  fn demosaic_hash(rgb: &Color2D<f32, 3>) -> u64 {
+    fnv1a64(
+      rgb
+        .pixels()
+        .iter()
+        .flat_map(|pixel| pixel.iter())
+        .flat_map(|value| value.to_bits().to_le_bytes()),
+    )
+  }
+
+  /// Pins the monolithic full-frame output across the kernel extraction:
+  /// the per-pixel expression trees, operand order, traversal shells, and the
+  /// `(g_nw_1 + g_center).abs()` quirk must all stay verbatim. Hashes were
+  /// captured from the pre-extraction passes on this fixture.
+  #[test]
+  fn full_frame_output_is_pinned_across_kernel_extraction() {
+    let mosaic = synthetic_mosaic(96, 64);
+    let colors = PlaneColor::new("RGB");
+    let expected: [(&str, u64); 4] = [
+      ("RGGB", 0x4854cf9a823b5e81),
+      ("BGGR", 0x21494ee705217881),
+      ("GBRG", 0x7d04146efbdaf38a),
+      ("GRBG", 0x3d0b8c166eb9b9d6),
+    ];
+    for (pattern, expected_hash) in expected {
+      let cfa = CFA::new(pattern);
+      let rgb = PPGDemosaic::new().demosaic(&mosaic, &cfa, &colors, mosaic.rect());
+      assert_eq!(
+        demosaic_hash(&rgb),
+        expected_hash,
+        "{pattern} full-frame demosaic hash drifted: 0x{:016x}",
+        demosaic_hash(&rgb)
+      );
+    }
+    // Offset ROI exercises the shifted-CFA path.
+    let roi = Rect::new(Point::new(3, 5), Dim2::new(88, 56));
+    let rgb = PPGDemosaic::new().demosaic(&mosaic, &CFA::new("RGGB"), &colors, roi);
+    assert_eq!(
+      demosaic_hash(&rgb),
+      0x67c8081cd4524a2f,
+      "offset-roi demosaic hash drifted: 0x{:016x}",
+      demosaic_hash(&rgb)
+    );
+  }
+
+  fn assert_region_bit_identical(mosaic: &PixF32, cfa: &CFA, colors: &PlaneColor, roi: Rect, region: Rect, context: &str) {
+    let full = PPGDemosaic::new().demosaic(mosaic, cfa, colors, roi);
+    let expected = full.crop(region);
+    let actual = PPGDemosaic::new().demosaic_region(mosaic, cfa, colors, roi, region);
+    assert_eq!(actual.valid.d, region.d, "{context}: valid dims");
+    let actual_crop = actual.rgb.crop(actual.valid);
+    assert_eq!(actual_crop.width, expected.width, "{context}: width");
+    assert_eq!(actual_crop.height, expected.height, "{context}: height");
+    for (index, (got, want)) in actual_crop.pixels().iter().zip(expected.pixels()).enumerate() {
+      for channel in 0..3 {
+        assert_eq!(
+          got[channel].to_bits(),
+          want[channel].to_bits(),
+          "{context}: pixel {index} channel {channel}: {} != {}",
+          got[channel],
+          want[channel]
+        );
+      }
+    }
+  }
+
+  /// Exhaustive sweep: patterns × roi offsets × region placements (corners,
+  /// edges, interior, 1×1, bands overlapping the 3px frame band, odd
+  /// offsets, full frame) must be bit-identical to the full-frame crop.
+  #[test]
+  fn region_demosaic_is_bit_identical_to_full_frame_crop() {
+    let mosaic = synthetic_mosaic(96, 64);
+    let colors = PlaneColor::new("RGB");
+    let roi_dim = Dim2::new(88, 56);
+    let regions: &[(usize, usize, usize, usize)] = &[
+      (0, 0, 88, 56), // full roi
+      (0, 0, 16, 12), // corners…
+      (72, 0, 16, 12),
+      (0, 44, 16, 12),
+      (72, 44, 16, 12),
+      (30, 0, 20, 10), // edges…
+      (30, 46, 20, 10),
+      (0, 20, 10, 16),
+      (78, 20, 10, 16),
+      (20, 15, 30, 20),   // interior
+      (37, 23, 1, 1),     // 1×1 interior
+      (2, 2, 1, 1),       // 1×1 inside the border band
+      (0, 0, 88, 5),      // horizontal band overlapping the top frame band
+      (0, 51, 88, 5),     // horizontal band overlapping the bottom frame band
+      (1, 1, 4, 4),       // fully inside the corner band
+      (7, 9, 13, 11),     // odd offsets and dims
+      (2, 30, 88 - 2, 9), // spans left band into right band
+    ];
+    for pattern in ["RGGB", "BGGR", "GBRG", "GRBG"] {
+      let cfa = CFA::new(pattern);
+      for (off_x, off_y) in [(0, 0), (1, 0), (0, 1), (1, 1), (3, 5)] {
+        let roi = Rect::new(Point::new(off_x, off_y), roi_dim);
+        for &(x, y, w, h) in regions {
+          let region = Rect::new(Point::new(x, y), Dim2::new(w, h));
+          let context = format!("{pattern} roi+({off_x},{off_y}) region {region:?}");
+          assert_region_bit_identical(&mosaic, &cfa, &colors, roi, region, &context);
+        }
+      }
+    }
+  }
+
+  /// A randomized partition of the roi into disjoint regions must reassemble
+  /// the exact full-frame result, independent of region order.
+  #[test]
+  fn partitioned_regions_reassemble_the_full_frame_exactly() {
+    let mosaic = synthetic_mosaic(96, 64);
+    let colors = PlaneColor::new("RGB");
+    let cfa = CFA::new("RGGB");
+    let roi = Rect::new(Point::new(1, 1), Dim2::new(93, 61));
+    let full = PPGDemosaic::new().demosaic(&mosaic, &cfa, &colors, roi);
+
+    // Deterministic irregular partition: uneven column and row cuts.
+    let col_cuts = [0usize, 5, 17, 40, 41, 70, 93];
+    let row_cuts = [0usize, 3, 4, 20, 47, 61];
+    let mut assembled = Color2D::<f32, 3>::new(roi.d.w, roi.d.h);
+    let mut covered = 0usize;
+    for rows in row_cuts.windows(2) {
+      for cols in col_cuts.windows(2) {
+        let region = Rect::new(Point::new(cols[0], rows[0]), Dim2::new(cols[1] - cols[0], rows[1] - rows[0]));
+        let part = PPGDemosaic::new().demosaic_region(&mosaic, &cfa, &colors, roi, region);
+        for row in 0..region.d.h {
+          for col in 0..region.d.w {
+            *assembled.at_mut(region.p.y + row, region.p.x + col) = *part.rgb.at(part.valid.p.y + row, part.valid.p.x + col);
+          }
+        }
+        covered += region.d.w * region.d.h;
+      }
+    }
+    assert_eq!(covered, roi.d.w * roi.d.h);
+    for (index, (got, want)) in assembled.pixels().iter().zip(full.pixels()).enumerate() {
+      for channel in 0..3 {
+        assert_eq!(got[channel].to_bits(), want[channel].to_bits(), "pixel {index} channel {channel}");
+      }
+    }
   }
 }
