@@ -164,7 +164,7 @@ impl HuffTable {
   }
 
   #[inline(always)]
-  pub fn huff_decode(&self, pump: &mut dyn BitPump) -> Result<i32, String> {
+  pub fn huff_decode<P: BitPump + ?Sized>(&self, pump: &mut P) -> Result<i32, String> {
     let code = pump.peek_bits(DECODE_CACHE_BITS) as usize;
     if let Some((bits, decode)) = self.decodecache[code] {
       match (decode, self.dng_bug) {
@@ -185,13 +185,13 @@ impl HuffTable {
   }
 
   #[inline(always)]
-  pub fn huff_decode_slow(&self, pump: &mut dyn BitPump) -> (u8, i32) {
+  pub fn huff_decode_slow<P: BitPump + ?Sized>(&self, pump: &mut P) -> (u8, i32) {
     let len = self.huff_len(pump);
     (len.0 + len.1, self.huff_diff(pump, len))
   }
 
   #[inline(always)]
-  pub fn huff_len(&self, pump: &mut dyn BitPump) -> (u8, u8, u8) {
+  pub fn huff_len<P: BitPump + ?Sized>(&self, pump: &mut P) -> (u8, u8, u8) {
     let code = pump.peek_bits(self.nbits) as usize;
     let (bits, len, shift) = self.hufftable[code];
     pump.consume_bits(bits as u32);
@@ -199,7 +199,7 @@ impl HuffTable {
   }
 
   #[inline(always)]
-  pub fn huff_get_bits(&self, pump: &mut dyn BitPump) -> u32 {
+  pub fn huff_get_bits<P: BitPump + ?Sized>(&self, pump: &mut P) -> u32 {
     let code = pump.peek_bits(self.nbits) as usize;
     let (bits, len, _) = self.hufftable[code];
     pump.consume_bits(bits as u32);
@@ -207,7 +207,7 @@ impl HuffTable {
   }
 
   #[inline(always)]
-  pub fn huff_diff(&self, pump: &mut dyn BitPump, input: (u8, u8, u8)) -> i32 {
+  pub fn huff_diff<P: BitPump + ?Sized>(&self, pump: &mut P, input: (u8, u8, u8)) -> i32 {
     let (_, len, shift) = input;
 
     match len {
