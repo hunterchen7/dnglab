@@ -24,6 +24,18 @@ enum RawSourceImpl {
 }
 
 impl RawSource {
+  /// Like [`new`](Self::new), but without populate/WillNeed/Sequential
+  /// readahead hints. For metadata-only consumers that touch a few hundred
+  /// KB of headers in a large file, hinting the whole file wastes I/O.
+  pub fn new_lazy(path: &Path) -> std::io::Result<Self> {
+    let file = File::open(path)?;
+    let mmap = unsafe { MmapOptions::new().map(&file)? };
+    Ok(Self {
+      path: path.canonicalize().unwrap_or_else(|_| path.to_owned()),
+      inner: RawSourceImpl::Memmap(mmap),
+    })
+  }
+
   pub fn new(path: &Path) -> std::io::Result<Self> {
     let file = File::open(path)?;
     let mmap = unsafe { MmapOptions::new().populate().map(&file)? };
