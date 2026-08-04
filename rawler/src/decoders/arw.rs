@@ -53,6 +53,142 @@ use super::ok_cfa_image;
 
 const SONY_E_MOUNT: &str = "e-mount";
 const SONY_A_MOUNT: &str = "a-mount";
+const SONY_LJPEG_TILE_SIZE: usize = 512;
+
+fn checked_sony_ljpeg_grid(width: usize, height: usize, tile_width: usize, tile_height: usize, cpp: usize) -> Result<(usize, usize, usize)> {
+  if width == 0 || height == 0 || tile_width == 0 || tile_height == 0 {
+    return Err(RawlerError::DecoderFailed(format!(
+      "ARW LJPEG: image and tile dimensions must be non-zero, got image {width}x{height} and tiles {tile_width}x{tile_height}"
+    )));
+  }
+
+  if tile_width != SONY_LJPEG_TILE_SIZE || tile_height != SONY_LJPEG_TILE_SIZE || !width.is_multiple_of(tile_width) || !height.is_multiple_of(tile_height) {
+    return Err(RawlerError::DecoderFailed(format!(
+      "ARW LJPEG: unsupported image/tile geometry {width}x{height} with {tile_width}x{tile_height} tiles; complete {SONY_LJPEG_TILE_SIZE}x{SONY_LJPEG_TILE_SIZE} tiles are required"
+    )));
+  }
+
+  let coltiles = width / tile_width;
+  let rowtiles = height / tile_height;
+  let tile_count = coltiles
+    .checked_mul(rowtiles)
+    .ok_or_else(|| RawlerError::DecoderFailed(format!("ARW LJPEG: tile count overflows for a {coltiles}x{rowtiles} grid")))?;
+
+  width
+    .checked_mul(cpp)
+    .and_then(|row_width| row_width.checked_mul(height))
+    .ok_or_else(|| RawlerError::DecoderFailed(format!("ARW LJPEG: output dimensions overflow for {width}x{height} with {cpp} components")))?;
+
+  Ok((coltiles, rowtiles, tile_count))
+}
+
+fn checked_sony_ljpeg_tiles<'a>(buffer: &'a [u8], offsets: &[u32], byte_counts: &[u32], expected_tiles: usize) -> Result<Vec<&'a [u8]>> {
+  if offsets.len() != byte_counts.len() || offsets.len() != expected_tiles {
+    return Err(RawlerError::DecoderFailed(format!(
+      "ARW LJPEG: tile grid requires {expected_tiles} entries, but TileOffsets has {} and TileByteCounts has {}",
+      offsets.len(),
+      byte_counts.len()
+    )));
+  }
+
+  offsets
+    .iter()
+    .zip(byte_counts)
+    .enumerate()
+    .map(|(tile, (&offset, &byte_count))| {
+      let offset =
+        usize::try_from(offset).map_err(|_| RawlerError::DecoderFailed(format!("ARW LJPEG: TileOffsets[{tile}] does not fit in memory address space")))?;
+      let byte_count = usize::try_from(byte_count)
+        .map_err(|_| RawlerError::DecoderFailed(format!("ARW LJPEG: TileByteCounts[{tile}] does not fit in memory address space")))?;
+      if byte_count == 0 {
+        return Err(RawlerError::DecoderFailed(format!("ARW LJPEG: TileByteCounts[{tile}] is zero")));
+      }
+      let end = offset
+        .checked_add(byte_count)
+        .ok_or_else(|| RawlerError::DecoderFailed(format!("ARW LJPEG: tile {tile} byte range overflows: offset {offset}, byte count {byte_count}")))?;
+      buffer.get(offset..end).ok_or_else(|| {
+        RawlerError::DecoderFailed(format!(
+          "ARW LJPEG: tile {tile} byte range {offset}..{end} exceeds file length {}",
+          buffer.len()
+        ))
+      })
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod sony_ljpeg_validation_tests {
+  use super::*;
+
+  #[test]
+  fn accepts_complete_sony_tile_grid() {
+    assert_eq!(checked_sony_ljpeg_grid(1024, 1536, 512, 512, 1).expect("valid grid"), (2, 3, 6));
+  }
+
+  #[test]
+  fn rejects_zero_or_partial_dimensions() {
+    for (width, height, tile_width, tile_height) in [
+      (0, 512, 512, 512),
+      (512, 0, 512, 512),
+      (512, 512, 0, 512),
+      (512, 512, 512, 0),
+      (513, 512, 512, 512),
+      (512, 513, 512, 512),
+      (512, 512, 256, 512),
+    ] {
+      assert!(
+        checked_sony_ljpeg_grid(width, height, tile_width, tile_height, 1).is_err(),
+        "accepted invalid {width}x{height} image with {tile_width}x{tile_height} tiles"
+      );
+    }
+  }
+
+  #[test]
+  fn rejects_tile_count_and_output_size_overflow() {
+    let largest_complete_dimension = (usize::MAX / SONY_LJPEG_TILE_SIZE) * SONY_LJPEG_TILE_SIZE;
+    let tile_error = checked_sony_ljpeg_grid(
+      largest_complete_dimension,
+      largest_complete_dimension,
+      SONY_LJPEG_TILE_SIZE,
+      SONY_LJPEG_TILE_SIZE,
+      1,
+    )
+    .expect_err("tile count must overflow");
+    assert!(tile_error.to_string().contains("tile count overflows"));
+
+    let output_error = checked_sony_ljpeg_grid(largest_complete_dimension, SONY_LJPEG_TILE_SIZE, SONY_LJPEG_TILE_SIZE, SONY_LJPEG_TILE_SIZE, 3)
+      .expect_err("output size must overflow");
+    assert!(output_error.to_string().contains("output dimensions overflow"));
+  }
+
+  #[test]
+  fn returns_exact_tile_slices_without_neighbor_bleed() {
+    let buffer = b"xxABCyyDEtrailing-data";
+    let tiles = checked_sony_ljpeg_tiles(buffer, &[2, 7], &[3, 2], 2).expect("valid tile table");
+    assert_eq!(tiles, [b"ABC".as_slice(), b"DE".as_slice()]);
+  }
+
+  #[test]
+  fn rejects_mismatched_tile_table_cardinality() {
+    for (offsets, byte_counts, expected) in [(&[0, 4][..], &[4][..], 2), (&[0][..], &[4][..], 2)] {
+      let error = checked_sony_ljpeg_tiles(&[0; 8], offsets, byte_counts, expected).expect_err("mismatched table must fail");
+      assert!(error.to_string().contains("TileOffsets"));
+      assert!(error.to_string().contains("TileByteCounts"));
+    }
+  }
+
+  #[test]
+  fn rejects_zero_and_out_of_file_tile_byte_counts() {
+    let zero_error = checked_sony_ljpeg_tiles(&[0; 8], &[0], &[0], 1).expect_err("empty tile must fail");
+    assert!(zero_error.to_string().contains("TileByteCounts[0] is zero"));
+
+    let truncated_error = checked_sony_ljpeg_tiles(&[0; 8], &[6], &[3], 1).expect_err("truncated tile must fail");
+    assert!(truncated_error.to_string().contains("6..9 exceeds file length 8"));
+
+    let offset_error = checked_sony_ljpeg_tiles(&[0; 8], &[9], &[1], 1).expect_err("out-of-file offset must fail");
+    assert!(offset_error.to_string().contains("9..10 exceeds file length 8"));
+  }
+}
 
 #[derive(Debug, Clone)]
 pub struct ArwDecoder<'a> {
@@ -468,25 +604,35 @@ impl<'a> ArwDecoder<'a> {
   /// For resolution-reduced files (cpp=3), pixels are encoded in YCbCr color space.
   pub(crate) fn decode_ljpeg(camera: &Camera, file: &RawSource, raw: &IFD, dummy: bool) -> Result<PixU16> {
     let offsets = raw.get_entry(TiffCommonTag::TileOffsets).ok_or("Unable to find TileOffsets")?;
+    let byte_counts = raw.get_entry(TiffCommonTag::TileByteCounts).ok_or("Unable to find TileByteCounts")?;
     let width = fetch_tiff_tag!(raw, TiffCommonTag::ImageWidth).force_usize(0);
     let height = fetch_tiff_tag!(raw, TiffCommonTag::ImageLength).force_usize(0);
     let twidth = fetch_tiff_tag!(raw, TiffCommonTag::TileWidth).force_usize(0);
     let tlength = fetch_tiff_tag!(raw, TiffCommonTag::TileLength).force_usize(0);
     let cpp = fetch_tiff_tag!(raw, TiffCommonTag::SamplesPerPixel).force_usize(0);
-    let coltiles = (width - 1) / twidth + 1;
-    let rowtiles = (height - 1) / tlength + 1;
+    let (coltiles, rowtiles, tile_count) = checked_sony_ljpeg_grid(width, height, twidth, tlength, cpp)?;
 
     log::debug!("Sony ARW LJPEG raw: width: {}, height: {}, cpp: {}", width, height, cpp);
-    log::debug!("LJPEG tile parameters: width: {}, length: {}, cpp: {}", twidth, tlength, cpp);
+    log::debug!(
+      "LJPEG tile parameters: width: {}, length: {}, grid: {}x{}, cpp: {}",
+      twidth,
+      tlength,
+      coltiles,
+      rowtiles,
+      cpp
+    );
 
-    if coltiles * rowtiles != offsets.count() as usize {
-      return Err(RawlerError::unsupported(
-        camera,
-        format!("ARW LJPEG: trying to decode {} tiles from {} offsets", coltiles * rowtiles, offsets.count()),
-      ));
-    }
     // Borrow the mapped file instead of copying ~36 MB per decode.
     let buffer = file.buf();
+    let offsets = match &offsets.value {
+      Value::Long(offsets) => offsets,
+      _ => return Err(RawlerError::DecoderFailed("ARW LJPEG: TileOffsets must contain LONG values".to_string())),
+    };
+    let byte_counts = match &byte_counts.value {
+      Value::Long(byte_counts) => byte_counts,
+      _ => return Err(RawlerError::DecoderFailed("ARW LJPEG: TileByteCounts must contain LONG values".to_string())),
+    };
+    let tiles = checked_sony_ljpeg_tiles(buffer, offsets, byte_counts, tile_count)?;
 
     if cpp == 3 {
       let mut image = decode_threaded_multiline(
@@ -498,8 +644,7 @@ impl<'a> ArwDecoder<'a> {
           let row = row / tlength;
           for col in 0..coltiles {
             log::debug!("Decode tile: row({}), col({})", row, col);
-            let offset = offsets.force_usize(row * coltiles + col);
-            let src = &buffer[offset..];
+            let src = tiles[row * coltiles + col];
             let decompressor =
               LjpegDecompressor::new(src).map_err(|err| format!("Creating LJPEG decompressor for ARW LJPEG tile ({row},{col}) failed: {err}"))?;
             let cpp = 3;
@@ -532,10 +677,9 @@ impl<'a> ArwDecoder<'a> {
       // tile — 140 rayon units at 33 MP instead of 10 row-strips — which
       // keeps asymmetric performance/efficiency cores busy to the end and
       // load-balances entropy-density variation between tiles. The direct
-      // rectangle writes assume the standard 512x512 tile grid dividing the
-      // frame exactly; any other geometry keeps the strip path below.
-      let tile_aligned = twidth == 512 && tlength == 512 && width % twidth == 0 && height % tlength == 0;
-      if tile_aligned && !dummy {
+      // rectangle writes assume the validated 512x512 grid above, so every
+      // task owns one complete, disjoint output rectangle.
+      if !dummy {
         use rayon::prelude::*;
         let mut out = crate::alloc_image_plain!(width, height, dummy);
         // A wrapper so disjoint per-tile output rectangles can be written
@@ -543,15 +687,13 @@ impl<'a> ArwDecoder<'a> {
         struct OutPtr(*mut u16);
         unsafe impl Sync for OutPtr {}
         let outptr = OutPtr(out.data.as_mut_ptr());
-        let first_offset = offsets.force_usize(0);
-        let template = LjpegDecompressorTemplate::new(&buffer[first_offset..]).map_err(RawlerError::DecoderFailed)?;
-        (0..rowtiles * coltiles)
+        let template = LjpegDecompressorTemplate::new(tiles[0]).map_err(RawlerError::DecoderFailed)?;
+        (0..tile_count)
           .into_par_iter()
           .map(|tile| {
             let row = tile / coltiles;
             let col = tile % coltiles;
-            let offset = offsets.force_usize(tile);
-            let src = &buffer[offset..];
+            let src = tiles[tile];
             let decompressor = template.for_source(src)?;
             let cpp = 4;
             let w = 256;
@@ -594,8 +736,7 @@ impl<'a> ArwDecoder<'a> {
         &(|strip: &mut [u16], row| {
           let row = row / tlength;
           for col in 0..coltiles {
-            let offset = offsets.force_usize(row * coltiles + col);
-            let src = &buffer[offset..];
+            let src = tiles[row * coltiles + col];
             let decompressor = LjpegDecompressor::new(src)?;
             let cpp = 4;
             let w = 256;
