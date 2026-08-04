@@ -1,5 +1,14 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use rawler::ljpeg92::LjpegCompressor;
+use rawler::{
+  CFA,
+  cfa::PlaneColor,
+  imgop::{
+    Dim2, Point, Rect,
+    sensor::bayer::{Demosaic, bilinear::Bilinear4Channel},
+  },
+  pixarray::PixF32,
+};
 use std::hint::black_box;
 
 fn generate_data(w: usize, h: usize, ncomp: usize) -> Vec<u16> {
@@ -26,6 +35,11 @@ fn copy_data(img: &[u16], w: usize, h: usize) {
   }
 }
 
+fn generate_cfa(width: usize, height: usize) -> PixF32 {
+  let data = (0..width * height).map(|index| (index % 16_384) as f32 / 16_383.0).collect();
+  PixF32::new_with(data, width, height)
+}
+
 fn criterion_benchmark(c: &mut Criterion) {
   let mut group = c.benchmark_group("ljpeg-encoder");
   // Configure Criterion.rs to detect smaller differences and increase sample size to improve
@@ -42,6 +56,21 @@ fn criterion_benchmark(c: &mut Criterion) {
     b.iter(|| copy_data(black_box(data), black_box(3000), black_box(2000)))
   });
 
+  group.finish();
+
+  let width = 2_048;
+  let height = 1_366;
+  let pixels = generate_cfa(width, height);
+  let cfa = CFA::new("RGBE");
+  let colors = PlaneColor::new("RGBE");
+  let roi = Rect::new(Point::zero(), Dim2::new(width, height));
+  let demosaic = Bilinear4Channel::new();
+
+  let mut group = c.benchmark_group("bilinear-4-channel");
+  group.significance_level(0.05).sample_size(20);
+  group.bench_function("2048x1366", |b| {
+    b.iter(|| black_box(demosaic.demosaic(black_box(&pixels), black_box(&cfa), black_box(&colors), black_box(roi))))
+  });
   group.finish();
 }
 
