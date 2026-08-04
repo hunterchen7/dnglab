@@ -939,6 +939,7 @@ mod tests {
 
   /// We reuse the decompressor to check both...
   use crate::decompressors::ljpeg::LjpegDecompressor;
+  use crate::decompressors::ljpeg::LjpegDecompressorTemplate;
 
   #[test]
   fn bitstream_test1() -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -986,6 +987,25 @@ mod tests {
     for i in 0..outbuf.len() {
       assert_eq!(outbuf[i], input_image[i]);
     }
+    Ok(())
+  }
+
+  #[test]
+  fn decompressor_template_preserves_matching_and_fallback_decodes() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    crate::init_test_logger();
+    let input: Vec<u16> = (0..16 * 16).map(|value| (value * 97) as u16).collect();
+    let jpeg = LjpegCompressor::new(&input, 16, 16, 1, 16, 1, 0, 0)?.encode()?;
+    let template = LjpegDecompressorTemplate::new(&jpeg)?;
+
+    let mut matching = vec![0; input.len()];
+    template.for_source(&jpeg)?.decode(&mut matching, 0, 16, 16, 16, false)?;
+    assert_eq!(matching, input);
+
+    let fallback_input: Vec<u16> = (0..8 * 8).map(|value| (value * 193) as u16).collect();
+    let fallback_jpeg = LjpegCompressor::new(&fallback_input, 8, 8, 1, 16, 1, 0, 0)?.encode()?;
+    let mut fallback = vec![0; fallback_input.len()];
+    template.for_source(&fallback_jpeg)?.decode(&mut fallback, 0, 8, 8, 8, false)?;
+    assert_eq!(fallback, fallback_input);
     Ok(())
   }
 

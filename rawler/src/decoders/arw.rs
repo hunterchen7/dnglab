@@ -13,6 +13,7 @@ use crate::bits::*;
 use crate::decoders::decode_threaded;
 use crate::decoders::decode_threaded_multiline;
 use crate::decompressors::ljpeg::LjpegDecompressor;
+use crate::decompressors::ljpeg::LjpegDecompressorTemplate;
 use crate::exif::Exif;
 use crate::formats::tiff::Entry;
 use crate::formats::tiff::GenericTiffReader;
@@ -542,6 +543,8 @@ impl<'a> ArwDecoder<'a> {
         struct OutPtr(*mut u16);
         unsafe impl Sync for OutPtr {}
         let outptr = OutPtr(out.data.as_mut_ptr());
+        let first_offset = offsets.force_usize(0);
+        let template = LjpegDecompressorTemplate::new(&buffer[first_offset..]).map_err(RawlerError::DecoderFailed)?;
         (0..rowtiles * coltiles)
           .into_par_iter()
           .map(|tile| {
@@ -549,7 +552,7 @@ impl<'a> ArwDecoder<'a> {
             let col = tile % coltiles;
             let offset = offsets.force_usize(tile);
             let src = &buffer[offset..];
-            let decompressor = LjpegDecompressor::new(src)?;
+            let decompressor = template.for_source(src)?;
             let cpp = 4;
             let w = 256;
             let h = 256;

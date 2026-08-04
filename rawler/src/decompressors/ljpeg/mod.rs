@@ -4,6 +4,7 @@ use crate::decompressors::ljpeg::decompressors::*;
 use crate::decompressors::ljpeg::huffman::*;
 use crate::pixarray::PixU16;
 use crate::pumps::ByteStream;
+use std::sync::Arc;
 
 mod decompressors;
 pub mod huffman;
@@ -125,10 +126,53 @@ impl SOFInfo {
 #[derive(Debug)]
 pub struct LjpegDecompressor<'a> {
   buffer: &'a [u8],
-  sof: SOFInfo,
+  sof: Arc<SOFInfo>,
   predictor: usize,
   point_transform: usize,
-  dhts: Vec<HuffTable>,
+  dhts: Arc<[HuffTable]>,
+}
+
+/// Parsed state that can be shared by independent LJPEG streams with an
+/// identical header. Sony tiled ARW files repeat the full SOF/DHT/SOS header
+/// for every tile, so rebuilding the large Huffman decode cache per tile is
+/// pure overhead.
+pub(crate) struct LjpegDecompressorTemplate {
+  header: Vec<u8>,
+  sof: Arc<SOFInfo>,
+  predictor: usize,
+  point_transform: usize,
+  dhts: Arc<[HuffTable]>,
+}
+
+impl LjpegDecompressorTemplate {
+  pub(crate) fn new(src: &[u8]) -> Result<Self, String> {
+    let decoder = LjpegDecompressor::new(src)?;
+    let header_len = src
+      .len()
+      .checked_sub(decoder.buffer.len())
+      .ok_or_else(|| "ljpeg: invalid entropy stream offset".to_string())?;
+    Ok(Self {
+      header: src[..header_len].to_vec(),
+      sof: Arc::clone(&decoder.sof),
+      predictor: decoder.predictor,
+      point_transform: decoder.point_transform,
+      dhts: Arc::clone(&decoder.dhts),
+    })
+  }
+
+  pub(crate) fn for_source<'a>(&self, src: &'a [u8]) -> Result<LjpegDecompressor<'a>, String> {
+    if !src.starts_with(&self.header) {
+      return LjpegDecompressor::new(src);
+    }
+
+    Ok(LjpegDecompressor {
+      buffer: &src[self.header.len()..],
+      sof: Arc::clone(&self.sof),
+      predictor: self.predictor,
+      point_transform: self.point_transform,
+      dhts: Arc::clone(&self.dhts),
+    })
+  }
 }
 
 impl<'a> LjpegDecompressor<'a> {
@@ -201,10 +245,10 @@ impl<'a> LjpegDecompressor<'a> {
     let offset = input.get_pos();
     Ok(LjpegDecompressor {
       buffer: &src[offset..],
-      sof,
+      sof: Arc::new(sof),
       predictor: pred,
       point_transform: pt,
-      dhts,
+      dhts: dhts.into(),
     })
   }
 
