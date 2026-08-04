@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1
 // Copyright 2021 Daniel Vogelbacher <daniel@chaospixel.com>
 
-use std::{iter, ops::Range};
+use std::{iter, marker::PhantomData, ops::Range, ptr::NonNull};
 
 use crate::pixarray::{LineMut, SubPixel};
 
@@ -131,19 +131,44 @@ where
   T: SubPixel,
 {
   fn into_tiles_iter_mut(self, width: usize, cpp: usize, tile_width: usize, tile_height: usize) -> std::result::Result<IntoTilesIter<'a, T>, ErrorNotTileable> {
-    assert!(width > 0, "Width and height must be greater than zero");
-    assert!(tile_width * tile_height > 0, "Tile width and height must be greater than zero");
-    assert!(cpp > 0, "cpp must be greater than zero");
-    if !self.len().is_multiple_of(tile_width * cpp * tile_height) {
+    let Some(row_width) = width.checked_mul(cpp) else {
+      return Err(ErrorNotTileable);
+    };
+    let Some(tile_line_len) = tile_width.checked_mul(cpp) else {
+      return Err(ErrorNotTileable);
+    };
+    if row_width == 0 || tile_line_len == 0 || tile_height == 0 || self.is_empty() || !self.len().is_multiple_of(row_width) {
       return Err(ErrorNotTileable);
     }
+    let height = self.len() / row_width;
+    if !width.is_multiple_of(tile_width) || !height.is_multiple_of(tile_height) {
+      return Err(ErrorNotTileable);
+    }
+    let Some(tile_count) = (width / tile_width).checked_mul(height / tile_height) else {
+      return Err(ErrorNotTileable);
+    };
+    let Some(covered_len) = tile_count.checked_mul(tile_line_len).and_then(|len| len.checked_mul(tile_height)) else {
+      return Err(ErrorNotTileable);
+    };
+    if covered_len != self.len() {
+      return Err(ErrorNotTileable);
+    }
+
+    // Preserve the provenance of the complete allocation. Deriving this
+    // pointer from a first-row subslice would make later strided rows
+    // out-of-bounds under Rust's pointer model even when their addresses stay
+    // inside the original allocation.
+    let base = NonNull::new(self.as_mut_ptr()).ok_or(ErrorNotTileable)?;
     Ok(IntoTilesIter {
       count: 0,
+      tile_count,
       width,
       cpp,
       tile_width,
       tile_height,
-      original: self,
+      len: self.len(),
+      base,
+      _borrow: PhantomData,
     })
   }
 }
@@ -153,30 +178,27 @@ where
 /// # Type Parameters
 /// - `T`: The type of elements in the slice.
 ///
-/// # Fields
-/// - `count`: The current tile index or count of tiles processed.
-/// - `width`: The width of the original image or data slice.
-/// - `tile_width`: The width of each tile.
-/// - `tile_height`: The height of each tile.
-/// - `original`: A mutable reference to the original data slice to be tiled.
-///
 /// This iterator yields mutable references to tiles within the original slice,
-/// allowing for in-place modification of each tile.
+/// allowing in-place modification. It retains the provenance and exclusive
+/// borrow of the complete allocation; each yielded tile owns one disjoint
+/// rectangle of the validated exact grid.
 pub struct IntoTilesIter<'a, T> {
   count: usize,
+  tile_count: usize,
   width: usize,
   cpp: usize,
   tile_width: usize,
   tile_height: usize,
-  original: &'a mut [T],
+  len: usize,
+  base: NonNull<T>,
+  _borrow: PhantomData<&'a mut [T]>,
 }
 
-impl<'a, T> IntoTilesIter<'a, T> {
-  /// Returns the total tile count
-  fn tile_count(&self) -> usize {
-    self.original.len() / self.cpp / (self.tile_height * self.tile_width)
-  }
-}
+// SAFETY: construction consumes one exclusive slice and validates an exact
+// rectangular tile grid. The iterator is the sole owner of its base pointer,
+// and `next` yields every disjoint tile rectangle at most once. Moving that
+// ownership to another thread is valid when the elements themselves are Send.
+unsafe impl<T: Send> Send for IntoTilesIter<'_, T> {}
 
 /// We know the exact amount of tiles that can be
 /// produced, so we mark the iterator as ExactSizeIterator
@@ -189,41 +211,38 @@ impl<'a, T> Iterator for IntoTilesIter<'a, T> {
   type Item = Tile<'a, T>;
 
   fn next(&mut self) -> Option<Self::Item> {
+    if self.count >= self.tile_count {
+      return None;
+    }
     let tile_cols = self.width / self.tile_width;
-    let _tile_rows = self.original.len() / self.cpp / (self.tile_height * self.width);
-
     let tile_x = self.count % tile_cols;
     let tile_y = self.count / tile_cols;
-
-    assert!(self.count <= self.tile_count());
-
-    let start_index = tile_x * (self.tile_width * self.cpp) + tile_y * (self.width * self.cpp) * self.tile_height;
     self.count += 1;
 
-    if start_index >= self.original.len() {
-      return None;
-    } else {
-      // The next tile line has always a distance equal to full image width.
-      let next_line_distance = self.width * self.cpp;
-      let first_line_begin = &mut self.original[start_index..];
-      if first_line_begin.len() < self.tile_height * next_line_distance - (tile_x * self.tile_width * self.cpp) {
-        // The tile input buffer is too small. Maybe an issue with component-per-pixels?
-        panic!("Tile buffer too small.")
-      }
-      let first_line = &mut first_line_begin[..self.tile_width * self.cpp];
+    // Every multiplication was represented in the validated complete grid at
+    // construction. Repeating it here cannot overflow, and the final row end
+    // is bounded by `len`.
+    let row_stride = self.width * self.cpp;
+    let line_len = self.tile_width * self.cpp;
+    let start_index = tile_y * self.tile_height * row_stride + tile_x * line_len;
+    let last_end = start_index + (self.tile_height - 1) * row_stride + line_len;
+    debug_assert!(last_end <= self.len);
 
-      Some(Tile {
-        first_line,
-        tile_height: self.tile_height,
-        width: self.width,
-        cpp: self.cpp,
-        _phantom: std::marker::PhantomData,
-      })
-    }
+    // SAFETY: `start_index < last_end <= len`, and `base` retains the
+    // provenance of the complete exclusively borrowed allocation.
+    let base = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(start_index)) };
+    Some(Tile {
+      base,
+      tile_height: self.tile_height,
+      row_stride,
+      line_len,
+      _borrow: PhantomData,
+    })
   }
 
   fn size_hint(&self) -> (usize, Option<usize>) {
-    (self.tile_count() - self.count, Some(self.tile_count() - self.count))
+    let remaining = self.tile_count - self.count;
+    (remaining, Some(remaining))
   }
 }
 
@@ -233,18 +252,15 @@ impl<'a, T> Iterator for IntoTilesIter<'a, T> {
 /// - `'a`: Lifetime of the data the tile references.
 /// - `T`: Pixel type contained in the tile.
 ///
-/// # Fields
-/// - `first_line`: Pointer to the first line (row) of the tile's pixel data.
-/// - `tile_height`: Number of rows in the tile.
-/// - `width`: Width of the entire pixel buffer (not just the tile).
-/// - `_phantom`: Marker to associate the lifetime `'a` and type `[T]` with the struct.
+/// Its base pointer retains the provenance of the complete source allocation,
+/// not only the first row. The private geometry was checked by
+/// [`TilesMut::into_tiles_iter_mut`].
 pub struct Tile<'a, T> {
-  // contains tile_width as well
-  first_line: *mut [T],
+  base: NonNull<T>,
   tile_height: usize,
-  width: usize, // of the pixbuf
-  cpp: usize,
-  _phantom: std::marker::PhantomData<&'a [T]>,
+  row_stride: usize,
+  line_len: usize,
+  _borrow: PhantomData<&'a mut [T]>,
 }
 
 impl<'a, T> Tile<'a, T> {
@@ -253,7 +269,9 @@ impl<'a, T> Tile<'a, T> {
   }
 }
 
-// TODO: Add safety note
+// SAFETY: `IntoTilesIter::next` yields each exact-grid rectangle once. A Tile
+// owns that exclusive rectangle for `'a`, and its iterator creates only
+// disjoint row slices within it. Moving the rectangle is valid for Send data.
 unsafe impl<T: Send> Send for Tile<'_, T> {}
 
 /// An iterator that allows mutable access to the lines of a `Tile`.
@@ -280,15 +298,14 @@ where
       return None;
     }
 
-    // Calculating the next line offset is easy - each tile has same width/height,
-    // so the distance is simply the full width of the image.
-    let next_line_distance = self.tile.width * self.tile.cpp;
-    let line_ptr = unsafe { (self.tile.first_line as *mut T).offset((self.current_line * next_line_distance) as isize) };
+    let offset = self.current_line * self.tile.row_stride;
     self.current_line += 1;
 
-    // This is safe because we check in the constructor if the line_ptr
-    // can be advanced until tile end line.
-    Some(unsafe { std::slice::from_raw_parts_mut(line_ptr, self.tile.first_line.len()) })
+    // SAFETY: the exact grid check proves this complete line is in the
+    // original allocation. Lines in one tile differ by `row_stride` and tiles
+    // have disjoint x/y rectangles, so no live mutable row slices overlap.
+    let line_ptr = unsafe { self.tile.base.as_ptr().add(offset) };
+    Some(unsafe { std::slice::from_raw_parts_mut(line_ptr, self.tile.line_len) })
   }
 
   fn size_hint(&self) -> (usize, Option<usize>) {
@@ -390,5 +407,74 @@ mod tests {
     let tiles: Vec<Tile<u16>> = tiles.collect();
 
     assert_eq!(tiles.len(), 6);
+  }
+
+  #[test]
+  fn tile_rows_retain_complete_allocation_provenance() {
+    #[rustfmt::skip]
+    let mut pixels = vec![
+       0,  1,   2,  3,
+       4,  5,   6,  7,
+       8,  9,  10, 11,
+      12, 13,  14, 15,
+    ];
+    let mut tiles = pixels.as_mut_slice().into_tiles_iter_mut(4, 1, 2, 2).expect("an exact 2x2 grid is tileable");
+
+    // Keep two tile owners live simultaneously, and keep every row borrow
+    // live until both iterators are exhausted. Miri's strict provenance model
+    // catches a later-row pointer derived from only a first-row subslice.
+    let left = tiles.next().expect("left tile");
+    let right = tiles.next().expect("right tile");
+    let left_rows: Vec<_> = left.into_iter_mut().collect();
+    let right_rows: Vec<_> = right.into_iter_mut().collect();
+    for row in left_rows {
+      row.fill(100);
+    }
+    for row in right_rows {
+      row.fill(200);
+    }
+
+    assert_eq!(pixels, vec![100, 100, 200, 200, 100, 100, 200, 200, 8, 9, 10, 11, 12, 13, 14, 15]);
+  }
+
+  #[test]
+  fn tiles_reject_incomplete_or_overflowing_geometry_without_panicking() {
+    let mut empty = Vec::<u16>::new();
+    assert!(empty.as_mut_slice().into_tiles_iter_mut(0, 1, 1, 1).is_err());
+    assert!(empty.as_mut_slice().into_tiles_iter_mut(1, 1, 1, 1).is_err());
+
+    let mut pixels = vec![0_u16; 24];
+    assert!(pixels.as_mut_slice().into_tiles_iter_mut(6, 0, 2, 2).is_err());
+    assert!(pixels.as_mut_slice().into_tiles_iter_mut(6, 1, 0, 2).is_err());
+    assert!(pixels.as_mut_slice().into_tiles_iter_mut(6, 1, 2, 0).is_err());
+    assert!(pixels.as_mut_slice().into_tiles_iter_mut(5, 1, 1, 1).is_err());
+    assert!(pixels.as_mut_slice().into_tiles_iter_mut(6, 1, 4, 2).is_err());
+    assert!(pixels.as_mut_slice().into_tiles_iter_mut(6, usize::MAX, 2, 2).is_err());
+    assert!(pixels.as_mut_slice().into_tiles_iter_mut(6, 1, usize::MAX, 2).is_err());
+  }
+
+  #[test]
+  fn exhausted_tile_iterators_keep_exact_size_contracts() {
+    let mut pixels = vec![0_u16; 16];
+    let mut tiles = pixels.as_mut_slice().into_tiles_iter_mut(4, 1, 2, 2).expect("exact grid");
+    assert_eq!(tiles.len(), 4);
+    let tile = tiles.next().expect("first tile");
+    assert_eq!(tiles.len(), 3);
+    for _ in 0..3 {
+      assert!(tiles.next().is_some());
+    }
+    assert_eq!(tiles.len(), 0);
+    assert!(tiles.next().is_none());
+    assert!(tiles.next().is_none());
+    assert_eq!(tiles.len(), 0);
+
+    let mut rows = tile.into_iter_mut();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.next().is_some());
+    assert_eq!(rows.len(), 1);
+    assert!(rows.next().is_some());
+    assert!(rows.next().is_none());
+    assert!(rows.next().is_none());
+    assert_eq!(rows.len(), 0);
   }
 }
