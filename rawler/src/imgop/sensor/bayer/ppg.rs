@@ -48,6 +48,17 @@ fn is_parallel_bayer(cfa: &CFA) -> bool {
     })
 }
 
+/// Select parallel row dispatch only when its runtime can be initialized.
+///
+/// Miri's strict-provenance mode rejects Crossbeam's integer-encoded epoch
+/// sentinel before Rayon can start a worker. Running the identical rows
+/// serially under Miri lets it inspect the PPG pointer kernels themselves;
+/// optimized production builds compile `cfg!(miri)` to `false`.
+#[inline]
+fn use_parallel_rows(cfa: &CFA) -> bool {
+  is_parallel_bayer(cfa) && !cfg!(miri)
+}
+
 /// PPG demosaic a raw image (f32 values)
 ///
 /// The PPG - Pattern Pixel Grouping - alogrithm was developed by Chuan-kai Lin
@@ -396,7 +407,7 @@ fn interpolate_green(img: &mut RgbF32, shifted: &CFA) {
       }
     }
   };
-  if is_parallel_bayer(shifted) {
+  if use_parallel_rows(shifted) {
     (3..row_end).into_par_iter().for_each(process_row);
   } else {
     (3..row_end).for_each(process_row);
@@ -432,7 +443,7 @@ fn interpolate_green_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset
       }
     }
   };
-  if is_parallel_bayer(shifted) {
+  if use_parallel_rows(shifted) {
     (local_row_first..local_row_last).into_par_iter().for_each(process_row);
   } else {
     (local_row_first..local_row_last).for_each(process_row);
@@ -473,7 +484,7 @@ fn interpolate_rb(img: &mut RgbF32, shifted: &CFA) {
       }
     }
   };
-  if is_parallel_bayer(shifted) {
+  if use_parallel_rows(shifted) {
     (3..row_end).into_par_iter().for_each(process_row);
   } else {
     (3..row_end).for_each(process_row);
@@ -510,7 +521,7 @@ fn interpolate_rb_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: P
       }
     }
   };
-  if is_parallel_bayer(shifted) {
+  if use_parallel_rows(shifted) {
     (local_row_first..local_row_last).into_par_iter().for_each(process_row);
   } else {
     (local_row_first..local_row_last).for_each(process_row);
