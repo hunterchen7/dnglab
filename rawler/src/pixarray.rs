@@ -1,5 +1,3 @@
-use std::cell::UnsafeCell;
-
 use multiversion::multiversion;
 use rayon::prelude::*;
 
@@ -335,34 +333,164 @@ where
 }
  */
 
-/// An ugly hack to get multiple mutable references to Pix2D
-pub struct SharedPix2D<T: SubPixel> {
-  pub inner: UnsafeCell<Pix2D<T>>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RectPartitionError {
+  ImageGeometry,
+  RectangleGeometry,
+  Coverage,
 }
 
-impl<T> SharedPix2D<T>
-where
-  T: SubPixel,
-{
-  pub fn new(inner: Pix2D<T>) -> Self {
-    Self { inner: inner.into() }
+/// One exclusively owned rectangular view into a pixel buffer.
+///
+/// Each row is a separate mutable slice because a strided rectangle is not
+/// contiguous in the source allocation. Instances are constructed together by
+/// [`partition_rect_rows_mut`], which proves that their rectangles cover the
+/// image exactly once before it creates any mutable row slices.
+pub(crate) struct RectRowsMut<'a, T> {
+  width: usize,
+  rows: Vec<&'a mut [T]>,
+}
+
+impl<T> RectRowsMut<'_, T> {
+  pub(crate) fn width(&self) -> usize {
+    self.width
   }
 
-  /// Get inner Pix2D<> reference
-  ///
-  /// # Safety
-  /// Only use this inside Rayon parallel iterators.
-  #[allow(clippy::mut_from_ref)]
-  pub unsafe fn inner_mut(&self) -> &mut Pix2D<T> {
-    unsafe { &mut *self.inner.get() }
+  pub(crate) fn height(&self) -> usize {
+    self.rows.len()
   }
 
-  pub fn into_inner(self) -> Pix2D<T> {
-    self.inner.into_inner()
+  #[inline(always)]
+  pub(crate) fn at_mut(&mut self, row: usize, col: usize) -> &mut T {
+    assert!(
+      row < self.height() && col < self.width,
+      "partition pixel ({row}, {col}) is outside {}x{}",
+      self.width,
+      self.height()
+    );
+    &mut self.rows[row][col]
   }
 }
 
-unsafe impl<T> Sync for SharedPix2D<T> where T: SubPixel {}
+/// Validates that rectangles partition an image exactly once.
+///
+/// This does not inspect or allocate the image buffer, so decoders can reject
+/// hostile strip metadata before committing memory for the decoded image.
+pub(crate) fn validate_rect_partition(width: usize, height: usize, rects: &[Rect]) -> std::result::Result<(), RectPartitionError> {
+  // Both current callers describe camera strips (at most a few hundred in
+  // known files). Bound hostile metadata before validation work or retained
+  // row-slice storage can scale with attacker-controlled u16 cardinalities.
+  const MAX_RECT_PARTITIONS: usize = 4_096;
+  const MAX_PAIRWISE_CHECKS: usize = 8_400_000;
+  const MAX_ROW_RECT_SCANS: usize = 8_000_000;
+  const MAX_PARTITION_ROW_REFS: usize = 1_000_000;
+  let Some(image_len) = width.checked_mul(height) else {
+    return Err(RectPartitionError::ImageGeometry);
+  };
+  if width == 0 || height == 0 || rects.is_empty() || rects.len() > MAX_RECT_PARTITIONS {
+    return Err(RectPartitionError::ImageGeometry);
+  }
+  let Some(pairwise_checks) = rects.len().checked_mul(rects.len().saturating_sub(1)).map(|checks| checks / 2) else {
+    return Err(RectPartitionError::ImageGeometry);
+  };
+  let Some(row_rect_scans) = height.checked_mul(rects.len()) else {
+    return Err(RectPartitionError::ImageGeometry);
+  };
+  if pairwise_checks > MAX_PAIRWISE_CHECKS || row_rect_scans > MAX_ROW_RECT_SCANS {
+    return Err(RectPartitionError::ImageGeometry);
+  }
+
+  let mut covered_area = 0_usize;
+  let mut partition_row_refs = 0_usize;
+  for rect in rects.iter().copied() {
+    if rect.d.w == 0 || rect.d.h == 0 {
+      return Err(RectPartitionError::RectangleGeometry);
+    }
+    let Some(right) = rect.p.x.checked_add(rect.d.w) else {
+      return Err(RectPartitionError::RectangleGeometry);
+    };
+    let Some(bottom) = rect.p.y.checked_add(rect.d.h) else {
+      return Err(RectPartitionError::RectangleGeometry);
+    };
+    if right > width || bottom > height {
+      return Err(RectPartitionError::RectangleGeometry);
+    }
+    let Some(rect_area) = rect.d.w.checked_mul(rect.d.h) else {
+      return Err(RectPartitionError::RectangleGeometry);
+    };
+    let Some(next_area) = covered_area.checked_add(rect_area) else {
+      return Err(RectPartitionError::RectangleGeometry);
+    };
+    covered_area = next_area;
+    let Some(next_row_refs) = partition_row_refs.checked_add(rect.d.h) else {
+      return Err(RectPartitionError::RectangleGeometry);
+    };
+    partition_row_refs = next_row_refs;
+  }
+  if covered_area != image_len || partition_row_refs > MAX_PARTITION_ROW_REFS {
+    return Err(RectPartitionError::Coverage);
+  }
+  for (left_index, left) in rects.iter().copied().enumerate() {
+    let left_right = left.p.x + left.d.w;
+    let left_bottom = left.p.y + left.d.h;
+    for right in rects.iter().copied().skip(left_index + 1) {
+      let right_right = right.p.x + right.d.w;
+      let right_bottom = right.p.y + right.d.h;
+      if left.p.x < right_right && right.p.x < left_right && left.p.y < right_bottom && right.p.y < left_bottom {
+        return Err(RectPartitionError::Coverage);
+      }
+    }
+  }
+
+  Ok(())
+}
+
+/// Splits an image into an exact set of non-overlapping rectangular views.
+///
+/// The rectangles can be supplied in any order. They must be non-empty,
+/// in-bounds, and cover every image pixel exactly once. The implementation uses
+/// only safe slice splitting, so each returned view owns mutable access to
+/// disjoint rows and can move to a worker thread safely.
+pub(crate) fn partition_rect_rows_mut<'a, T>(
+  data: &'a mut [T],
+  width: usize,
+  height: usize,
+  rects: &[Rect],
+) -> std::result::Result<Vec<RectRowsMut<'a, T>>, RectPartitionError> {
+  let Some(image_len) = width.checked_mul(height) else {
+    return Err(RectPartitionError::ImageGeometry);
+  };
+  if data.len() != image_len {
+    return Err(RectPartitionError::ImageGeometry);
+  }
+  validate_rect_partition(width, height, rects)?;
+
+  let mut rect_order: Vec<usize> = (0..rects.len()).collect();
+  rect_order.sort_unstable_by_key(|rect_index| rects[*rect_index].p.x);
+  let mut partition_rows: Vec<Vec<&'a mut [T]>> = rects.iter().map(|rect| Vec::with_capacity(rect.d.h)).collect();
+  for (row_index, row) in data.chunks_exact_mut(width).enumerate() {
+    let mut remainder = row;
+    for rect_index in rect_order.iter().copied() {
+      let rect = rects[rect_index];
+      if row_index < rect.p.y || row_index >= rect.p.y + rect.d.h {
+        continue;
+      }
+      let (partition_row, next) = remainder.split_at_mut(rects[rect_index].d.w);
+      partition_rows[rect_index].push(partition_row);
+      remainder = next;
+    }
+    debug_assert!(remainder.is_empty());
+  }
+
+  debug_assert!(partition_rows.iter().zip(rects).all(|(rows, rect)| rows.len() == rect.d.h));
+  Ok(
+    rects
+      .iter()
+      .zip(partition_rows)
+      .map(|(rect, rows)| RectRowsMut { width: rect.d.w, rows })
+      .collect(),
+  )
+}
 
 #[derive(Clone)]
 pub struct Color2D<T, const N: usize> {
@@ -623,7 +751,10 @@ macro_rules! alloc_image_ok {
 
 #[cfg(test)]
 mod tests {
-  use super::{Color2D, PixU16};
+  use super::{Color2D, PixU16, partition_rect_rows_mut};
+  use crate::imgop::{Dim2, Point, Rect};
+  #[cfg(not(miri))]
+  use rayon::prelude::*;
 
   #[test]
   #[should_panic(expected = "outside 2x2")]
@@ -643,5 +774,86 @@ mod tests {
   #[should_panic]
   fn color2d_rejects_inconsistent_safe_construction() {
     let _ = Color2D::<u16, 3>::new_with(vec![[0; 3]; 3], 2, 2);
+  }
+
+  #[test]
+  fn disjoint_rect_partitions_match_sequential_and_parallel_writes() {
+    let width = 8;
+    let height = 6;
+    let rects = [
+      Rect::new(Point::new(3, 0), Dim2::new(5, 2)),
+      Rect::new(Point::new(0, 0), Dim2::new(3, 6)),
+      Rect::new(Point::new(3, 2), Dim2::new(2, 4)),
+      Rect::new(Point::new(5, 2), Dim2::new(3, 4)),
+    ];
+    let mut sequential = vec![0_u16; width * height];
+    let mut parallel = sequential.clone();
+
+    for (partition_index, mut partition) in partition_rect_rows_mut(&mut sequential, width, height, &rects).unwrap().into_iter().enumerate() {
+      for row in 0..partition.height() {
+        for col in 0..partition.width() {
+          *partition.at_mut(row, col) = (partition_index * 1_000 + row * 100 + col) as u16;
+        }
+      }
+    }
+    let parallel_partitions = partition_rect_rows_mut(&mut parallel, width, height, &rects).unwrap();
+    #[cfg(not(miri))]
+    parallel_partitions
+      .into_par_iter()
+      .enumerate()
+      .for_each(|(partition_index, mut partition)| fill_partition(partition_index, &mut partition));
+    #[cfg(miri)]
+    parallel_partitions
+      .into_iter()
+      .enumerate()
+      .for_each(|(partition_index, mut partition)| fill_partition(partition_index, &mut partition));
+
+    fn fill_partition(partition_index: usize, partition: &mut super::RectRowsMut<'_, u16>) {
+      for row in 0..partition.height() {
+        for col in 0..partition.width() {
+          *partition.at_mut(row, col) = (partition_index * 1_000 + row * 100 + col) as u16;
+        }
+      }
+    }
+
+    assert_eq!(parallel, sequential);
+    assert_eq!(&parallel[..8], &[1_000, 1_001, 1_002, 0, 1, 2, 3, 4]);
+    assert_eq!(&parallel[2 * width..3 * width], &[1_200, 1_201, 1_202, 2_000, 2_001, 3_000, 3_001, 3_002]);
+  }
+
+  #[test]
+  fn rect_partitions_reject_malformed_geometry() {
+    let mut pixels = vec![0_u16; 16];
+    // The total area still equals the image area. This reaches the pairwise
+    // overlap proof instead of failing the earlier area check.
+    let overlap = [Rect::new(Point::zero(), Dim2::new(3, 4)), Rect::new(Point::new(2, 0), Dim2::new(1, 4))];
+    assert!(partition_rect_rows_mut(&mut pixels, 4, 4, &overlap).is_err());
+
+    let gap = [Rect::new(Point::zero(), Dim2::new(1, 4)), Rect::new(Point::new(2, 0), Dim2::new(2, 4))];
+    assert!(partition_rect_rows_mut(&mut pixels, 4, 4, &gap).is_err());
+
+    let out_of_bounds = [Rect::new(Point::new(3, 0), Dim2::new(2, 4))];
+    assert!(partition_rect_rows_mut(&mut pixels, 4, 4, &out_of_bounds).is_err());
+
+    let overflow = [Rect::new(Point::new(usize::MAX, 0), Dim2::new(2, 4))];
+    assert!(partition_rect_rows_mut(&mut pixels, 4, 4, &overflow).is_err());
+
+    let empty = [Rect::new(Point::zero(), Dim2::new(0, 4))];
+    assert!(partition_rect_rows_mut(&mut pixels, 4, 4, &empty).is_err());
+
+    let full = [Rect::new(Point::zero(), Dim2::new(4, 4))];
+    assert!(partition_rect_rows_mut(&mut pixels[..15], 4, 4, &full).is_err());
+
+    let too_many = vec![Rect::new(Point::zero(), Dim2::new(1, 1)); 4_097];
+    let mut wide_pixels = vec![0_u16; 4_097];
+    assert!(partition_rect_rows_mut(&mut wide_pixels, 4_097, 1, &too_many).is_err());
+
+    let too_many_row_scans = vec![Rect::new(Point::zero(), Dim2::new(1, 1)); 4_000];
+    let mut tall_pixels = vec![0_u16; 2_001];
+    assert!(partition_rect_rows_mut(&mut tall_pixels, 1, 2_001, &too_many_row_scans).is_err());
+
+    let too_many_row_refs: Vec<_> = (0..1_000).map(|col| Rect::new(Point::new(col, 0), Dim2::new(1, 1_001))).collect();
+    let mut unit_pixels = vec![(); 1_001_000];
+    assert!(partition_rect_rows_mut(&mut unit_pixels, 1_000, 1_001, &too_many_row_refs).is_err());
   }
 }

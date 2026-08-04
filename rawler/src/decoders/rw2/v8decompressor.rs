@@ -6,14 +6,15 @@
 // Ported from C++ to Rust by Daniel Vogelbacher
 
 use itertools::Itertools;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
 use crate::{
   alloc_image_ok,
   bits::{Endian, clamp},
   decoders::{Result, rw2::PanasonicTag},
   formats::tiff::IFD,
-  pixarray::{PixU16, SharedPix2D},
+  imgop::{Dim2, Point, Rect},
+  pixarray::{PixU16, RectRowsMut, partition_rect_rows_mut, validate_rect_partition},
   pumps::{BitPump, BitPumpReverseBitsMSB, ByteStream},
   rawsource::RawSource,
 };
@@ -364,40 +365,118 @@ fn make_gammatable(params: &CF2Params) -> Option<Vec<u16>> {
   }
 }
 
+fn panasonic_v8_rectangles(params: &CF2Params, width: usize, height: usize) -> Result<Vec<Rect>> {
+  let strips_horizontal = usize::from(params.num_of_strips_h);
+  let strips_vertical = usize::from(params.num_of_strips_v);
+  if strips_horizontal == 0 || strips_vertical == 0 {
+    return Err("Panasonic V8 strip grid must be non-empty".into());
+  }
+  let Some(strip_count) = strips_horizontal.checked_mul(strips_vertical) else {
+    return Err("Panasonic V8 strip count overflows".into());
+  };
+  let Some(image_len) = width.checked_mul(height) else {
+    return Err("Panasonic V8 image dimensions overflow".into());
+  };
+  if width == 0 || height == 0 || strip_count > image_len / 4 {
+    return Err("Panasonic V8 strip count cannot fit the image".into());
+  }
+  if [
+    params.strip_byte_offsets.len(),
+    params.strip_line_offsets.len(),
+    params.strip_data_size.len(),
+    params.strip_widths.len(),
+    params.strip_heights.len(),
+  ]
+  .into_iter()
+  .any(|count| count != strip_count)
+  {
+    return Err("Panasonic V8 strip metadata has inconsistent cardinality".into());
+  }
+  if params.gamma_point.len() < 6 || params.gamma_slope.len() < 6 {
+    return Err("Panasonic V8 gamma tables are truncated".into());
+  }
+  if params.huf_table.len() != 17 || params.huf_shift_down.len() < 17 {
+    return Err("Panasonic V8 Huffman metadata has invalid cardinality".into());
+  }
+  if params.huf_shift_down.iter().take(17).any(|value| value & 0x00ff != 0) {
+    return Err("Panasonic V8 shifted Huffman samples are unsupported".into());
+  }
+  for (bit_count, symbol) in params.huf_table.iter().copied() {
+    if !(1..=16).contains(&bit_count) {
+      return Err("Panasonic V8 Huffman code length is invalid".into());
+    }
+    let max_symbol = if bit_count == 16 { u16::MAX } else { (1_u16 << bit_count) - 1 };
+    if symbol > max_symbol {
+      return Err("Panasonic V8 Huffman symbol exceeds its code length".into());
+    }
+  }
+  for (left_index, (left_bits, left_symbol)) in params.huf_table.iter().copied().enumerate() {
+    for (right_bits, right_symbol) in params.huf_table.iter().copied().skip(left_index + 1) {
+      let (short_bits, short_symbol, long_bits, long_symbol) = if left_bits <= right_bits {
+        (left_bits, left_symbol, right_bits, right_symbol)
+      } else {
+        (right_bits, right_symbol, left_bits, left_symbol)
+      };
+      if short_symbol == long_symbol >> (long_bits - short_bits) {
+        return Err("Panasonic V8 Huffman codes are not prefix-free".into());
+      }
+    }
+  }
+
+  params
+    .strip_line_offsets
+    .iter()
+    .zip(&params.strip_widths)
+    .zip(&params.strip_heights)
+    .map(|((offset, strip_width), strip_height)| {
+      let strip_width = usize::from(*strip_width);
+      let strip_height = usize::from(*strip_height);
+      if strip_width == 0 || strip_height == 0 || !strip_width.is_multiple_of(2) || !strip_height.is_multiple_of(2) {
+        return Err("Panasonic V8 strip dimensions must be non-zero and even".into());
+      }
+      Ok(Rect::new(
+        Point::new(usize::from(offset.cols), usize::from(offset.rows)),
+        Dim2::new(strip_width, strip_height),
+      ))
+    })
+    .collect()
+}
+
 /// Decode Panasonic V8 bitstreams
 pub(crate) fn decode_panasonic_v8(rawfile: &RawSource, width: usize, height: usize, _bps: u32, ifd: &IFD, dummy: bool) -> Result<PixU16> {
-  let out = alloc_image_ok!(width, height, dummy);
+  // Preserve the decoder-wide dummy fast path: it deliberately avoids parsing
+  // format metadata and leaves pixels uninitialized for dimension probing.
+  if dummy {
+    return Ok(PixU16::new_uninit(width, height));
+  }
 
   let params = CF2Params::new(ifd)?;
   log::debug!("pana8: params: {:?}", params);
+  let rectangles = panasonic_v8_rectangles(&params, width, height)?;
+  validate_rect_partition(width, height, &rectangles).map_err(|error| format!("Panasonic V8 strip rectangles do not partition the image: {error:?}"))?;
+  let mut out = alloc_image_ok!(width, height, false);
+  let outputs = partition_rect_rows_mut(out.pixels_mut(), width, height, &rectangles)
+    .map_err(|error| format!("Panasonic V8 strip rectangles do not partition the image: {error:?}"))?;
 
-  assert_eq!(
-    params.strip_widths.iter().map(|x| *x as i32).sum::<i32>() as usize / params.num_of_strips_v as usize,
-    width
-  );
-
-  // Shared output buffer, we need to write from multiple rayon threads to output image.
-  let shared_pix = SharedPix2D::new(out);
-
-  let total_strip_count = (params.num_of_strips_h * params.num_of_strips_v) as usize;
+  let total_strip_count = rectangles.len();
   let mut bitstreams = Vec::with_capacity(total_strip_count);
   for strip_id in 0..total_strip_count {
     bitstreams.push(rawfile.subview(params.strip_byte_offsets[strip_id] as u64, (params.strip_data_size[strip_id] as u64 + 7) / 8)?);
   }
 
-  // Parallel decode multiple strips
-  (0..total_strip_count).into_par_iter().for_each(|strip_id| {
-    let buf = &bitstreams[strip_id];
-    decode_strip(buf, &params, strip_id, unsafe { shared_pix.inner_mut() });
+  outputs.into_par_iter().enumerate().for_each(|(strip_id, mut output)| {
+    let buf = bitstreams[strip_id];
+    decode_strip(buf, &params, strip_id, &mut output);
   });
-  Ok(shared_pix.into_inner())
+  Ok(out)
 }
 
 /// Decode a single strip
-fn decode_strip(buf: &[u8], params: &CF2Params, strip_id: usize, out: &mut PixU16) {
+fn decode_strip(buf: &[u8], params: &CF2Params, strip_id: usize, out: &mut RectRowsMut<'_, u16>) {
   let mut pump = BitPumpReverseBitsMSB::new(buf);
   let width = params.strip_widths[strip_id] as usize;
   let height = params.strip_heights[strip_id] as usize;
+  debug_assert_eq!((out.width(), out.height()), (width, height));
   let halfheight = height >> 1;
   let halfwidth = width >> 1;
   let doublewidth = halfwidth * 4;
@@ -475,21 +554,124 @@ fn decode_strip(buf: &[u8], params: &CF2Params, strip_id: usize, out: &mut PixU1
     // Line buffer contains two rows packed into one row with double width.
     assert_eq!(linebuf.len(), 2 * width);
     for col in (0..width).step_by(2) {
-      let row_offset = params.strip_line_offsets[strip_id].rows as usize;
-      let left_margin = params.strip_line_offsets[strip_id].cols as usize;
-      let dest_row = row_offset + (curr_row * 2);
+      let dest_row = curr_row * 2;
       if let Some(gamma_table) = &state.gamma_table {
         debug_assert!(!gamma_table.is_empty());
-        *out.at_mut(dest_row + 0, left_margin + col + 0) = gamma_table[linebuf[2 * col + 0] as usize];
-        *out.at_mut(dest_row + 0, left_margin + col + 1) = gamma_table[linebuf[2 * col + 1] as usize];
-        *out.at_mut(dest_row + 1, left_margin + col + 0) = gamma_table[linebuf[2 * col + 2] as usize];
-        *out.at_mut(dest_row + 1, left_margin + col + 1) = gamma_table[linebuf[2 * col + 3] as usize];
+        *out.at_mut(dest_row + 0, col + 0) = gamma_table[linebuf[2 * col + 0] as usize];
+        *out.at_mut(dest_row + 0, col + 1) = gamma_table[linebuf[2 * col + 1] as usize];
+        *out.at_mut(dest_row + 1, col + 0) = gamma_table[linebuf[2 * col + 2] as usize];
+        *out.at_mut(dest_row + 1, col + 1) = gamma_table[linebuf[2 * col + 3] as usize];
       } else {
-        *out.at_mut(dest_row + 0, left_margin + col + 0) = linebuf[2 * col + 0];
-        *out.at_mut(dest_row + 0, left_margin + col + 1) = linebuf[2 * col + 1];
-        *out.at_mut(dest_row + 1, left_margin + col + 0) = linebuf[2 * col + 2];
-        *out.at_mut(dest_row + 1, left_margin + col + 1) = linebuf[2 * col + 3];
+        *out.at_mut(dest_row + 0, col + 0) = linebuf[2 * col + 0];
+        *out.at_mut(dest_row + 0, col + 1) = linebuf[2 * col + 1];
+        *out.at_mut(dest_row + 1, col + 0) = linebuf[2 * col + 2];
+        *out.at_mut(dest_row + 1, col + 1) = linebuf[2 * col + 3];
       }
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn layout_params(offsets: &[(u16, u16)], widths: &[u16], heights: &[u16], strips_horizontal: u16, strips_vertical: u16) -> CF2Params {
+    let strip_count = offsets.len();
+    CF2Params {
+      strip_height: 0,
+      strip_width: 0,
+      gamma_point: vec![65_536; 6],
+      gamma_slope: vec![0; 6],
+      gamma_clip_val: u16::MAX,
+      huf_init_val0: 0,
+      huf_init_val1: 0,
+      huf_init_val2: 0,
+      huf_init_val3: 0,
+      huf_table: (0..17).map(|symbol| (5, symbol)).collect(),
+      huf_shift_down: vec![0; 17],
+      num_of_strips_h: strips_horizontal,
+      num_of_strips_v: strips_vertical,
+      strip_byte_offsets: vec![0; strip_count],
+      strip_line_offsets: offsets.iter().map(|(cols, rows)| StripLineOffset { cols: *cols, rows: *rows }).collect(),
+      strip_data_size: vec![8; strip_count],
+      strip_widths: widths.to_vec(),
+      strip_heights: heights.to_vec(),
+    }
+  }
+
+  #[test]
+  fn panasonic_v8_layout_maps_a_complete_grid_in_original_strip_order() {
+    let params = layout_params(&[(4, 0), (0, 2), (0, 0), (4, 2)], &[4; 4], &[2; 4], 2, 2);
+    let rectangles = panasonic_v8_rectangles(&params, 8, 4).unwrap();
+    assert_eq!(rectangles[0], Rect::new(Point::new(4, 0), Dim2::new(4, 2)));
+    assert_eq!(rectangles[1], Rect::new(Point::new(0, 2), Dim2::new(4, 2)));
+
+    let mut pixels = vec![0_u16; 32];
+    let partitions = partition_rect_rows_mut(&mut pixels, 8, 4, &rectangles).unwrap();
+    assert_eq!(
+      partitions.iter().map(|partition| (partition.width(), partition.height())).collect_vec(),
+      vec![(4, 2); 4]
+    );
+  }
+
+  #[test]
+  fn panasonic_v8_layout_rejects_bad_counts_and_dimensions() {
+    let valid = layout_params(&[(0, 0), (4, 0)], &[4, 4], &[2, 2], 2, 1);
+
+    let mut zero_divisor = valid.clone();
+    zero_divisor.num_of_strips_v = 0;
+    assert!(panasonic_v8_rectangles(&zero_divisor, 8, 2).is_err());
+
+    let mut wrong_cardinality = valid.clone();
+    wrong_cardinality.strip_data_size.pop();
+    assert!(panasonic_v8_rectangles(&wrong_cardinality, 8, 2).is_err());
+
+    let odd_width = layout_params(&[(0, 0), (3, 0)], &[3, 3], &[2, 2], 2, 1);
+    assert!(panasonic_v8_rectangles(&odd_width, 6, 2).is_err());
+
+    let odd_height = layout_params(&[(0, 0)], &[4], &[3], 1, 1);
+    assert!(panasonic_v8_rectangles(&odd_height, 4, 3).is_err());
+
+    let mut short_gamma = valid.clone();
+    short_gamma.gamma_slope.truncate(5);
+    assert!(panasonic_v8_rectangles(&short_gamma, 8, 2).is_err());
+
+    let mut short_huffman = valid.clone();
+    short_huffman.huf_shift_down.truncate(16);
+    assert!(panasonic_v8_rectangles(&short_huffman, 8, 2).is_err());
+
+    let mut invalid_huffman_code = valid;
+    invalid_huffman_code.huf_table[0] = (1, 2);
+    assert!(panasonic_v8_rectangles(&invalid_huffman_code, 8, 2).is_err());
+  }
+
+  #[test]
+  fn panasonic_v8_layout_rejects_shifted_and_ambiguous_huffman_codes() {
+    let valid = layout_params(&[(0, 0), (4, 0)], &[4, 4], &[2, 2], 2, 1);
+
+    let mut unsupported_shift = valid.clone();
+    unsupported_shift.huf_shift_down[0] = 0x20;
+    assert!(panasonic_v8_rectangles(&unsupported_shift, 8, 2).is_err());
+
+    let mut duplicate_code = valid.clone();
+    duplicate_code.huf_table[1] = duplicate_code.huf_table[0];
+    assert!(panasonic_v8_rectangles(&duplicate_code, 8, 2).is_err());
+
+    let mut prefix_conflict = valid;
+    prefix_conflict.huf_table[0] = (1, 0);
+    assert!(panasonic_v8_rectangles(&prefix_conflict, 8, 2).is_err());
+  }
+
+  #[test]
+  fn panasonic_v8_layout_cannot_create_overlapping_gapped_or_out_of_bounds_partitions() {
+    for (params, width) in [
+      (layout_params(&[(0, 0), (2, 0)], &[4, 4], &[2, 2], 2, 1), 8),
+      (layout_params(&[(0, 0), (4, 0)], &[2, 2], &[2, 2], 2, 1), 6),
+      (layout_params(&[(0, 0), (6, 0)], &[4, 4], &[2, 2], 2, 1), 8),
+    ] {
+      let rectangles = panasonic_v8_rectangles(&params, width, 2).unwrap();
+      let mut pixels = vec![0_u16; width * 2];
+      assert!(partition_rect_rows_mut(&mut pixels, width, 2, &rectangles).is_err());
     }
   }
 }

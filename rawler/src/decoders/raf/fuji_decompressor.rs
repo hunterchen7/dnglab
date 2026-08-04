@@ -15,8 +15,8 @@ use crate::{
   bits::{Endian, log2ceil},
   buffer::PaddedBuf,
   cfa::CFAColor,
-  imgop::Dim2,
-  pixarray::{PixU16, SharedPix2D},
+  imgop::{Dim2, Point, Rect},
+  pixarray::{PixU16, RectRowsMut, partition_rect_rows_mut, validate_rect_partition},
   pumps::{BitPump, BitPumpMSB, ByteStream},
 };
 
@@ -162,7 +162,8 @@ impl Header {
 }
 
 impl Strip {
-  fn decompress_strip(&self, src: &PaddedBuf, header: &Header, params: &Params, q_bases: Option<&[u8]>, out: &mut PixU16) {
+  fn decompress_strip(&self, src: &PaddedBuf, header: &Header, params: &Params, q_bases: Option<&[u8]>, out: &mut RectRowsMut<'_, u16>) {
+    debug_assert_eq!((out.width(), out.height()), (self.width(), usize::from(header.raw_height)));
     let mut info_block = CompressedBlock::new(header, params);
     log::debug!("Fuji strip offset: {}, len: {}", self.offset, self.size);
 
@@ -248,6 +249,33 @@ impl Strip {
   }
 }
 
+fn fuji_strip_rectangles(header: &Header, strip_count: usize, width: usize, height: usize) -> Result<Vec<Rect>> {
+  if Dim2::new(width, height) != Dim2::new(header.raw_width.into(), header.raw_height.into()) {
+    return Err("RAF header specifies different dimensions".into());
+  }
+  let blocks_in_row = usize::from(header.blocks_in_row);
+  if strip_count != blocks_in_row || blocks_in_row == 0 {
+    return Err("Fuji strip metadata has inconsistent cardinality".into());
+  }
+  let block_width = usize::from(header.block_size);
+  let mut rectangles = Vec::with_capacity(strip_count);
+  for strip_index in 0..strip_count {
+    let Some(offset_x) = block_width.checked_mul(strip_index) else {
+      return Err("Fuji strip offset overflows".into());
+    };
+    let strip_width = if strip_index + 1 == strip_count {
+      width.checked_sub(offset_x).ok_or("Fuji final strip starts outside the image")?
+    } else {
+      block_width
+    };
+    if strip_width == 0 || strip_width > block_width {
+      return Err("Fuji final strip width is invalid".into());
+    }
+    rectangles.push(Rect::new(Point::new(offset_x, 0), Dim2::new(strip_width, height)));
+  }
+  Ok(rectangles)
+}
+
 /// We need PaddedBuf here, because the buffer is divided
 /// into multiple strips and each strip is feed into a BitPump.
 /// Each pump need as litte bit more overhead at the end.
@@ -271,11 +299,9 @@ pub(super) fn decompress_fuji(buf: &PaddedBuf, width: usize, height: usize, _bps
   if !header.is_valid() {
     return Err("Fuji header is not valid".into());
   }
-  assert_eq!(
-    Dim2::new(width, height),
-    Dim2::new(header.raw_width.into(), header.raw_height.into()),
-    "RAF header specifies different dimensions!"
-  );
+  if Dim2::new(width, height) != Dim2::new(header.raw_width.into(), header.raw_height.into()) {
+    return Err("RAF header specifies different dimensions".into());
+  }
 
   let params = Params::new(&header);
   log::debug!("Params: {:?}", params);
@@ -324,22 +350,24 @@ pub(super) fn decompress_fuji(buf: &PaddedBuf, width: usize, height: usize, _bps
     })
     .collect();
 
-  assert!(stream.remaining_bytes() <= 16);
+  if stream.remaining_bytes() > 16 {
+    return Err("Fuji compressed blocks do not consume the payload".into());
+  }
 
-  let out = SharedPix2D::new(PixU16::new(width, height));
+  let rectangles = fuji_strip_rectangles(&header, strips.len(), width, height)?;
+  validate_rect_partition(width, height, &rectangles).map_err(|error| format!("Fuji strip rectangles do not partition the image: {error:?}"))?;
+  let mut out = PixU16::new(width, height);
+  let outputs = partition_rect_rows_mut(out.pixels_mut(), width, height, &rectangles)
+    .map_err(|error| format!("Fuji strip rectangles do not partition the image: {error:?}"))?;
 
-  // Process each strip
-  strips.par_iter().for_each(|strip| {
+  strips.par_iter().zip(outputs.into_par_iter()).for_each(|(strip, mut output)| {
     let line_step = (header.total_lines as usize + 0xF) & !0xF;
     // Each strip has it's own q_bases
     let q_bases_strip = q_bases.as_ref().map(|buf| &buf[strip.n * line_step..]);
-    // DANGEROUS: We need multiple mut refs here. This should be
-    // safe as be only write pixels to pre-allocated memory.
-    let outbuf = unsafe { out.inner_mut() };
-    strip.decompress_strip(buf, &header, &params, q_bases_strip, outbuf);
+    strip.decompress_strip(buf, &header, &params, q_bases_strip, &mut output);
   });
 
-  Ok(out.into_inner())
+  Ok(out)
 }
 
 impl ColorPos {
@@ -438,7 +466,7 @@ impl CompressedBlock {
   }
 
   /// Copy line from decoding buffer to output
-  fn copy_line<F>(&self, strip: &Strip, cur_line: usize, index_f: F, out: &mut PixU16)
+  fn copy_line<F>(&self, strip: &Strip, cur_line: usize, index_f: F, out: &mut RectRowsMut<'_, u16>)
   where
     F: Fn(usize) -> usize,
   {
@@ -462,19 +490,19 @@ impl CompressedBlock {
           _ => unreachable!(),
         };
         let p = self.linebuf[line_idx][1 + index_f(pixel_count)];
-        *out.at_mut(strip.offset_y(cur_line) + row_count, strip.offset_x() + pixel_count) = p;
+        *out.at_mut(strip.offset_y(cur_line) + row_count, pixel_count) = p;
       }
     }
   }
 
   /// Copy line by Bayer pattern
-  fn copy_line_to_bayer(&self, strip: &Strip, cur_line: usize, out: &mut PixU16) {
+  fn copy_line_to_bayer(&self, strip: &Strip, cur_line: usize, out: &mut RectRowsMut<'_, u16>) {
     let index = |pixel_count: usize| -> usize { pixel_count >> 1 };
     self.copy_line(strip, cur_line, index, out);
   }
 
   /// Copy line by X-Trans pattern
-  fn copy_line_to_xtrans(&self, strip: &Strip, cur_line: usize, out: &mut PixU16) {
+  fn copy_line_to_xtrans(&self, strip: &Strip, cur_line: usize, out: &mut RectRowsMut<'_, u16>) {
     let index = |pixel_count: usize| -> usize { (((pixel_count * 2 / 3) & 0x7FFFFFFE) | ((pixel_count % 3) & 1)) + ((pixel_count % 3) >> 1) };
     self.copy_line(strip, cur_line, index, out);
   }
@@ -1102,3 +1130,54 @@ const XT_LINE_B2: usize = 15;
 const XT_LINE_B3: usize = 16;
 const XT_LINE_B4: usize = 17;
 const XT_LINE_TOTAL: usize = 18;
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn two_block_header() -> Header {
+    Header {
+      signature: 0x4953,
+      lossless: 1,
+      raw_type: 0,
+      raw_bits: 14,
+      raw_height: 12,
+      raw_rounded_width: 1_536,
+      raw_width: 1_008,
+      block_size: 768,
+      blocks_in_row: 2,
+      total_lines: 2,
+    }
+  }
+
+  #[test]
+  fn fuji_layout_maps_full_width_blocks_and_the_narrow_tail() {
+    let header = two_block_header();
+    assert!(header.is_valid());
+    let rectangles = fuji_strip_rectangles(&header, 2, 1_008, 12).unwrap();
+    assert_eq!(
+      rectangles,
+      vec![Rect::new(Point::zero(), Dim2::new(768, 12)), Rect::new(Point::new(768, 0), Dim2::new(240, 12)),]
+    );
+
+    let mut pixels = vec![0_u16; 1_008 * 12];
+    let partitions = partition_rect_rows_mut(&mut pixels, 1_008, 12, &rectangles).unwrap();
+    assert_eq!((partitions[0].width(), partitions[0].height()), (768, 12));
+    assert_eq!((partitions[1].width(), partitions[1].height()), (240, 12));
+  }
+
+  #[test]
+  fn fuji_layout_rejects_count_dimension_and_tail_mismatches() {
+    let header = two_block_header();
+    assert!(fuji_strip_rectangles(&header, 1, 1_008, 12).is_err());
+    assert!(fuji_strip_rectangles(&header, 2, 1_008, 6).is_err());
+
+    let mut zero_tail = header.clone();
+    zero_tail.raw_width = 768;
+    assert!(fuji_strip_rectangles(&zero_tail, 2, 768, 12).is_err());
+
+    let mut wide_tail = header;
+    wide_tail.raw_width = 1_560;
+    assert!(fuji_strip_rectangles(&wide_tail, 2, 1_560, 12).is_err());
+  }
+}
