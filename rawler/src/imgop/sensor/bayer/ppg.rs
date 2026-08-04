@@ -22,6 +22,32 @@ impl PPGDemosaic {
   }
 }
 
+/// True only for the four 2x2 Bayer checkerboards for which each PPG pass
+/// reads immutable components and writes a distinct missing component.
+///
+/// `CFA::is_rgb()` also accepts larger RGB mosaics such as Fuji X-Trans.
+/// Their adjacent same-color cells invalidate the parallel disjointness proof,
+/// so those patterns use the sequential compatibility path below.
+#[inline]
+fn is_parallel_bayer(cfa: &CFA) -> bool {
+  if cfa.width != 2 || cfa.height != 2 {
+    return false;
+  }
+  let [a, b, c, d] = [cfa.color_at(0, 0), cfa.color_at(0, 1), cfa.color_at(1, 0), cfa.color_at(1, 1)];
+  let checkerboard = ((a == CFA_COLOR_G && d == CFA_COLOR_G) && ((b == CFA_COLOR_R && c == CFA_COLOR_B) || (b == CFA_COLOR_B && c == CFA_COLOR_R)))
+    || ((b == CFA_COLOR_G && c == CFA_COLOR_G) && ((a == CFA_COLOR_R && d == CFA_COLOR_B) || (a == CFA_COLOR_B && d == CFA_COLOR_R)));
+  checkerboard
+    // CFA dimensions are public, so do not trust them as proof that the
+    // private lookup table really repeats every 2x2 cells. Verify the whole
+    // table before allowing unsafe parallel component access.
+    && (0..48).all(|row| {
+      (0..48).all(|col| {
+        let expected = [a, b, c, d][(row % 2) * 2 + col % 2];
+        cfa.color_at(row, col) == expected
+      })
+    })
+}
+
 /// PPG demosaic a raw image (f32 values)
 ///
 /// The PPG - Pattern Pixel Grouping - alogrithm was developed by Chuan-kai Lin
@@ -181,16 +207,16 @@ fn border_pixel_kernel(input: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: P
 /// selection over original cross samples. Reads only original Bayer values,
 /// never another pass's output.
 #[inline(always)]
-fn green_pixel_kernel(dataptr: &Color2DPtr<f32, 3>, row: usize, col: usize, ch: usize, pixel: &mut [f32; 3]) {
-  let x = pixel[ch];
-  let n_1 = unsafe { dataptr.at(row - 1, col)[CFA_COLOR_G] };
-  let n_2 = unsafe { dataptr.at(row - 2, col)[ch] };
-  let e_1 = unsafe { dataptr.at(row, col + 1)[CFA_COLOR_G] };
-  let e_2 = unsafe { dataptr.at(row, col + 2)[ch] };
-  let s_1 = unsafe { dataptr.at(row + 1, col)[CFA_COLOR_G] };
-  let s_2 = unsafe { dataptr.at(row + 2, col)[ch] };
-  let w_1 = unsafe { dataptr.at(row, col - 1)[CFA_COLOR_G] };
-  let w_2 = unsafe { dataptr.at(row, col - 2)[ch] };
+fn green_pixel_kernel(dataptr: &Color2DPtr<f32, 3>, row: usize, col: usize, ch: usize) {
+  let x = unsafe { dataptr.read_component(row, col, ch) };
+  let n_1 = unsafe { dataptr.read_component(row - 1, col, CFA_COLOR_G) };
+  let n_2 = unsafe { dataptr.read_component(row - 2, col, ch) };
+  let e_1 = unsafe { dataptr.read_component(row, col + 1, CFA_COLOR_G) };
+  let e_2 = unsafe { dataptr.read_component(row, col + 2, ch) };
+  let s_1 = unsafe { dataptr.read_component(row + 1, col, CFA_COLOR_G) };
+  let s_2 = unsafe { dataptr.read_component(row + 2, col, ch) };
+  let w_1 = unsafe { dataptr.read_component(row, col - 1, CFA_COLOR_G) };
+  let w_2 = unsafe { dataptr.read_component(row, col - 2, ch) };
 
   // Calculate the gradients for each direction.
   let n = (x - n_2).abs() * 2.0 + (n_1 - s_1);
@@ -220,65 +246,68 @@ fn green_pixel_kernel(dataptr: &Color2DPtr<f32, 3>, row: usize, col: usize, ch: 
   } else {
     (s_1 * 3.0 + n_1 + x - s_2) / 4.0
   };
-  pixel[CFA_COLOR_G] = p_green;
+  unsafe { dataptr.write_component(row, col, CFA_COLOR_G, p_green) };
 }
 
 /// Per-pixel body of the fused R/B pass at a green pixel: hue transit along
 /// each axis from original neighbor samples and the completed green plane.
 #[inline(always)]
-fn rb_at_green_kernel(dataptr: &Color2DPtr<f32, 3>, shifted: &CFA, row: usize, col: usize, pixel: &mut [f32; 3]) {
+fn rb_at_green_kernel(dataptr: &Color2DPtr<f32, 3>, shifted: &CFA, row: usize, col: usize) {
   let h_ch = shifted.color_at(row, col + 1); // horizontal corresponding channel
   let v_ch = shifted.color_at(row + 1, col); // vertical corresponding channel
 
   // Green samples in all directions
-  let g_x = pixel[CFA_COLOR_G];
-  let g_w = unsafe { dataptr.at(row, col - 1)[CFA_COLOR_G] };
-  let g_e = unsafe { dataptr.at(row, col + 1)[CFA_COLOR_G] };
-  let g_n = unsafe { dataptr.at(row - 1, col)[CFA_COLOR_G] };
-  let g_s = unsafe { dataptr.at(row + 1, col)[CFA_COLOR_G] };
+  let g_x = unsafe { dataptr.read_component(row, col, CFA_COLOR_G) };
+  let g_w = unsafe { dataptr.read_component(row, col - 1, CFA_COLOR_G) };
+  let g_e = unsafe { dataptr.read_component(row, col + 1, CFA_COLOR_G) };
+  let g_n = unsafe { dataptr.read_component(row - 1, col, CFA_COLOR_G) };
+  let g_s = unsafe { dataptr.read_component(row + 1, col, CFA_COLOR_G) };
   // Horizontal samples for channel (R or B)
-  let h_w = unsafe { dataptr.at(row, col - 1).get_unchecked(h_ch) };
-  let h_e = unsafe { dataptr.at(row, col + 1).get_unchecked(h_ch) };
+  let h_w = unsafe { dataptr.read_component(row, col - 1, h_ch) };
+  let h_e = unsafe { dataptr.read_component(row, col + 1, h_ch) };
   // Vertial samples for channel (R or B)
-  let v_n = unsafe { dataptr.at(row - 1, col).get_unchecked(v_ch) };
-  let v_s = unsafe { dataptr.at(row + 1, col).get_unchecked(v_ch) };
+  let v_n = unsafe { dataptr.read_component(row - 1, col, v_ch) };
+  let v_s = unsafe { dataptr.read_component(row + 1, col, v_ch) };
 
-  *unsafe { pixel.get_unchecked_mut(h_ch) } = hue_transit(g_w, g_x, g_e, *h_w, *h_e);
-  *unsafe { pixel.get_unchecked_mut(v_ch) } = hue_transit(g_n, g_x, g_s, *v_n, *v_s);
+  unsafe {
+    dataptr.write_component(row, col, h_ch, hue_transit(g_w, g_x, g_e, h_w, h_e));
+    dataptr.write_component(row, col, v_ch, hue_transit(g_n, g_x, g_s, v_n, v_s));
+  }
 }
 
 /// Per-pixel body of the fused R/B pass at a non-green pixel: diagonal
 /// gradient selection. The `(g_nw_1 + g_center).abs()` term reproduces
 /// upstream rawler verbatim (plus, not minus) — changing it changes output.
 #[inline(always)]
-fn rb_at_nongreen_kernel(dataptr: &Color2DPtr<f32, 3>, shifted: &CFA, row: usize, col: usize, pixel: &mut [f32; 3]) {
+fn rb_at_nongreen_kernel(dataptr: &Color2DPtr<f32, 3>, shifted: &CFA, row: usize, col: usize) {
   let x_ch = shifted.color_at(row, col); // current
   let y_ch = if x_ch == CFA_COLOR_R { CFA_COLOR_B } else { CFA_COLOR_R };
 
-  let y_ne_1 = unsafe { dataptr.at(row - 1, col + 1)[y_ch] };
-  let y_sw_1 = unsafe { dataptr.at(row + 1, col - 1)[y_ch] };
-  let x_ne_2 = unsafe { dataptr.at(row - 2, col + 2)[x_ch] };
-  let x_center = pixel[x_ch];
-  let x_sw_2 = unsafe { dataptr.at(row + 2, col - 2)[x_ch] };
-  let g_ne_1 = unsafe { dataptr.at(row - 1, col + 1)[CFA_COLOR_G] };
-  let g_center = pixel[CFA_COLOR_G];
-  let g_sw_1 = unsafe { dataptr.at(row + 1, col - 1)[CFA_COLOR_G] };
-  let y_nw_1 = unsafe { dataptr.at(row - 1, col - 1)[y_ch] };
-  let y_se_1 = unsafe { dataptr.at(row + 1, col + 1)[y_ch] };
-  let x_nw_2 = unsafe { dataptr.at(row - 2, col - 2)[x_ch] };
-  let x_se_2 = unsafe { dataptr.at(row + 2, col + 2)[x_ch] };
-  let g_nw_1 = unsafe { dataptr.at(row - 1, col - 1)[CFA_COLOR_G] };
-  let g_se_1 = unsafe { dataptr.at(row + 1, col + 1)[CFA_COLOR_G] };
+  let y_ne_1 = unsafe { dataptr.read_component(row - 1, col + 1, y_ch) };
+  let y_sw_1 = unsafe { dataptr.read_component(row + 1, col - 1, y_ch) };
+  let x_ne_2 = unsafe { dataptr.read_component(row - 2, col + 2, x_ch) };
+  let x_center = unsafe { dataptr.read_component(row, col, x_ch) };
+  let x_sw_2 = unsafe { dataptr.read_component(row + 2, col - 2, x_ch) };
+  let g_ne_1 = unsafe { dataptr.read_component(row - 1, col + 1, CFA_COLOR_G) };
+  let g_center = unsafe { dataptr.read_component(row, col, CFA_COLOR_G) };
+  let g_sw_1 = unsafe { dataptr.read_component(row + 1, col - 1, CFA_COLOR_G) };
+  let y_nw_1 = unsafe { dataptr.read_component(row - 1, col - 1, y_ch) };
+  let y_se_1 = unsafe { dataptr.read_component(row + 1, col + 1, y_ch) };
+  let x_nw_2 = unsafe { dataptr.read_component(row - 2, col - 2, x_ch) };
+  let x_se_2 = unsafe { dataptr.read_component(row + 2, col + 2, x_ch) };
+  let g_nw_1 = unsafe { dataptr.read_component(row - 1, col - 1, CFA_COLOR_G) };
+  let g_se_1 = unsafe { dataptr.read_component(row + 1, col + 1, CFA_COLOR_G) };
 
   let ne = (y_ne_1 - y_sw_1).abs() + (x_ne_2 - x_center).abs() + (x_center - x_sw_2).abs() + (g_ne_1 - g_center).abs() + (g_center - g_sw_1).abs();
 
   let nw = (y_nw_1 - y_se_1).abs() + (x_nw_2 - x_center).abs() + (x_center - x_se_2).abs() + (g_nw_1 + g_center).abs() + (g_center - g_se_1).abs();
 
-  pixel[y_ch] = if ne < nw {
+  let value = if ne < nw {
     hue_transit(g_ne_1, g_center, g_sw_1, y_ne_1, y_sw_1)
   } else {
     hue_transit(g_nw_1, g_center, g_se_1, y_nw_1, y_se_1)
   };
+  unsafe { dataptr.write_component(row, col, y_ch, value) };
 }
 
 /// PPG Demosaic: Interpolate borders
@@ -294,16 +323,21 @@ fn interpolate_borders(input: &mut RgbF32, shifted: &CFA) {
   let w = input.width;
   let h = input.height;
   let frame = Dim2::new(w, h);
-  // Iterate over all rows
+  // When either pair of three-pixel border bands overlaps, every pixel is a
+  // border pixel. Expressing the bands directly also avoids the old `h - 3`
+  // and `w - 3` underflow/infinite-loop cases on tiny frames.
   for row in 0..h {
-    let mut col = 0;
-    while col < w {
-      // Full process first 3 and last 3 rows, process only left and right 3 pixels for all other
-      if col == 3 && row >= 3 && row < h - 3 {
-        col = w - 3 // go to right border
+    if row < 3 || row >= h.saturating_sub(3) || w <= 6 {
+      for col in 0..w {
+        border_pixel_kernel(input, shifted, frame, Point::zero(), row, col);
       }
+      continue;
+    }
+    for col in 0..3 {
       border_pixel_kernel(input, shifted, frame, Point::zero(), row, col);
-      col += 1;
+    }
+    for col in w - 3..w {
+      border_pixel_kernel(input, shifted, frame, Point::zero(), row, col);
     }
   }
 }
@@ -342,20 +376,31 @@ fn interpolate_borders_region(input: &mut RgbF32, shifted: &CFA, frame: Dim2, of
 fn interpolate_green(img: &mut RgbF32, shifted: &CFA) {
   let w = img.width;
   let h = img.height;
+  let row_end = h.saturating_sub(3);
+  let col_end = w.saturating_sub(3);
+  if row_end <= 3 || col_end <= 3 {
+    return;
+  }
 
-  // Secondary data pointer, so we can have a mutable subslice reference
-  // inside the par_* methods and a second immutable reference to the whole
-  // image. This is not possible in Rust without unsafe code.
-  let dataptr = img.data_ptr();
+  // Every task writes only the missing green component of its own non-green
+  // pixel. All reads are original known CFA components, so no read overlaps a
+  // write and rows can execute in parallel without fabricating aliased Rust
+  // references to the backing allocation.
+  let dataptr = img.data_mut_ptr();
 
-  img.pixels_mut().par_chunks_exact_mut(w).enumerate().skip(3).take(h - 6).for_each(|(row, buf)| {
-    for (col, pixel) in buf.iter_mut().enumerate().skip(3).take(w - 6) {
+  let process_row = |row| {
+    for col in 3..w - 3 {
       if shifted.color_at(row, col) != CFA_COLOR_G {
         let ch = shifted.color_at(row, col); // It's R or B
-        green_pixel_kernel(&dataptr, row, col, ch, pixel);
+        green_pixel_kernel(&dataptr, row, col, ch);
       }
     }
-  });
+  };
+  if is_parallel_bayer(shifted) {
+    (3..row_end).into_par_iter().for_each(process_row);
+  } else {
+    (3..row_end).for_each(process_row);
+  }
 }
 
 /// Frame-interior slice of [`interpolate_green`] for a halo-padded region
@@ -364,8 +409,6 @@ fn interpolate_green(img: &mut RgbF32, shifted: &CFA) {
 /// radius-2 original read stays inside the buffer.
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
 fn interpolate_green_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, target_lo: Point, target_hi: Point) {
-  let w = img.width;
-
   // Frame-global interior classification: rows/cols in [3, frame - 3).
   let row_first = target_lo.y.max(3);
   let row_last = target_hi.y.min(frame.h - 3);
@@ -375,22 +418,25 @@ fn interpolate_green_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset
     return;
   }
 
-  let dataptr = img.data_ptr();
+  let dataptr = img.data_mut_ptr();
+  let local_row_first = row_first - offset.y;
+  let local_row_last = row_last - offset.y;
+  let local_col_first = col_first - offset.x;
+  let local_col_last = col_last - offset.x;
 
-  img
-    .pixels_mut()
-    .par_chunks_exact_mut(w)
-    .enumerate()
-    .skip(row_first - offset.y)
-    .take(row_last - row_first)
-    .for_each(|(row, buf)| {
-      for (col, pixel) in buf.iter_mut().enumerate().skip(col_first - offset.x).take(col_last - col_first) {
-        if shifted.color_at(row, col) != CFA_COLOR_G {
-          let ch = shifted.color_at(row, col); // It's R or B
-          green_pixel_kernel(&dataptr, row, col, ch, pixel);
-        }
+  let process_row = |row| {
+    for col in local_col_first..local_col_last {
+      if shifted.color_at(row, col) != CFA_COLOR_G {
+        let ch = shifted.color_at(row, col); // It's R or B
+        green_pixel_kernel(&dataptr, row, col, ch);
       }
-    });
+    }
+  };
+  if is_parallel_bayer(shifted) {
+    (local_row_first..local_row_last).into_par_iter().for_each(process_row);
+  } else {
+    (local_row_first..local_row_last).for_each(process_row);
+  }
 }
 
 /// PPG Demosaic: Interpolate the remaining R/B channels in one pass.
@@ -407,21 +453,31 @@ fn interpolate_green_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset
 fn interpolate_rb(img: &mut RgbF32, shifted: &CFA) {
   let w = img.width;
   let h = img.height;
+  let row_end = h.saturating_sub(3);
+  let col_end = w.saturating_sub(3);
+  if row_end <= 3 || col_end <= 3 {
+    return;
+  }
 
-  // Secondary data pointer, so we can have a mutable subslice reference
-  // inside the par_* methods and a second immutable reference to the whole
-  // image. This is not possible in Rust without unsafe code.
-  let dataptr = img.data_ptr();
+  // This pass reads only the completed green plane and known CFA components;
+  // it writes missing R/B components at the current pixel. Those component
+  // locations are disjoint across tasks and from every concurrent read.
+  let dataptr = img.data_mut_ptr();
 
-  img.pixels_mut().par_chunks_exact_mut(w).enumerate().skip(3).take(h - 6).for_each(|(row, buf)| {
-    for (col, pixel) in buf.iter_mut().enumerate().skip(3).take(w - 6) {
+  let process_row = |row| {
+    for col in 3..col_end {
       if shifted.color_at(row, col) == CFA_COLOR_G {
-        rb_at_green_kernel(&dataptr, shifted, row, col, pixel);
+        rb_at_green_kernel(&dataptr, shifted, row, col);
       } else {
-        rb_at_nongreen_kernel(&dataptr, shifted, row, col, pixel);
+        rb_at_nongreen_kernel(&dataptr, shifted, row, col);
       }
     }
-  });
+  };
+  if is_parallel_bayer(shifted) {
+    (3..row_end).into_par_iter().for_each(process_row);
+  } else {
+    (3..row_end).for_each(process_row);
+  }
 }
 
 /// Frame-interior slice of the fused R/B pass for a halo-padded region buffer
@@ -430,8 +486,6 @@ fn interpolate_rb(img: &mut RgbF32, shifted: &CFA) {
 /// region border/green passes over region ⊕ 1.
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
 fn interpolate_rb_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, region: Rect) {
-  let w = img.width;
-
   // Frame-global interior classification: rows/cols in [3, frame - 3).
   let row_first = region.p.y.max(3);
   let row_last = (region.p.y + region.d.h).min(frame.h - 3);
@@ -441,23 +495,26 @@ fn interpolate_rb_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: P
     return;
   }
 
-  let dataptr = img.data_ptr();
+  let dataptr = img.data_mut_ptr();
+  let local_row_first = row_first - offset.y;
+  let local_row_last = row_last - offset.y;
+  let local_col_first = col_first - offset.x;
+  let local_col_last = col_last - offset.x;
 
-  img
-    .pixels_mut()
-    .par_chunks_exact_mut(w)
-    .enumerate()
-    .skip(row_first - offset.y)
-    .take(row_last - row_first)
-    .for_each(|(row, buf)| {
-      for (col, pixel) in buf.iter_mut().enumerate().skip(col_first - offset.x).take(col_last - col_first) {
-        if shifted.color_at(row, col) == CFA_COLOR_G {
-          rb_at_green_kernel(&dataptr, shifted, row, col, pixel);
-        } else {
-          rb_at_nongreen_kernel(&dataptr, shifted, row, col, pixel);
-        }
+  let process_row = |row| {
+    for col in local_col_first..local_col_last {
+      if shifted.color_at(row, col) == CFA_COLOR_G {
+        rb_at_green_kernel(&dataptr, shifted, row, col);
+      } else {
+        rb_at_nongreen_kernel(&dataptr, shifted, row, col);
       }
-    });
+    }
+  };
+  if is_parallel_bayer(shifted) {
+    (local_row_first..local_row_last).into_par_iter().for_each(process_row);
+  } else {
+    (local_row_first..local_row_last).for_each(process_row);
+  }
 }
 
 /// PPG helper procedure to calculate hue transit
@@ -539,6 +596,48 @@ mod tests {
       "offset-roi demosaic hash drifted: 0x{:016x}",
       demosaic_hash(&rgb)
     );
+  }
+
+  #[test]
+  fn small_frame_raw_pointer_kernels_are_finite() {
+    let mosaic = synthetic_mosaic(8, 8);
+    let rgb = PPGDemosaic::new().demosaic(&mosaic, &CFA::new("RGGB"), &PlaneColor::new("RGB"), mosaic.rect());
+    assert!(rgb.pixels().iter().flatten().all(|value| value.is_finite()));
+  }
+
+  #[test]
+  fn empty_and_tiny_interpolation_frames_stay_in_bounds() {
+    let cfa = CFA::new("RGGB");
+    for (width, height) in [(0, 0), (0, 2), (2, 0), (1, 8), (2, 8), (4, 8), (8, 1), (8, 2), (8, 4)] {
+      let mut rgb = RgbF32::new(width, height);
+      interpolate_borders(&mut rgb, &cfa);
+      interpolate_green(&mut rgb, &cfa);
+      interpolate_rb(&mut rgb, &cfa);
+      assert_eq!(rgb.pixels().len(), width * height);
+      assert!(rgb.pixels().iter().flatten().all(|value| value.is_finite()));
+    }
+  }
+
+  #[test]
+  fn larger_rgb_mosaics_use_the_race_free_compatibility_path() {
+    let xtrans_pattern = "GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG";
+    let xtrans = CFA::new(xtrans_pattern);
+    assert!(xtrans.is_rgb());
+    assert!(!is_parallel_bayer(&xtrans));
+    let mut forged_dimensions = CFA::new(xtrans_pattern);
+    forged_dimensions.width = 2;
+    forged_dimensions.height = 2;
+    assert!(
+      !is_parallel_bayer(&forged_dimensions),
+      "public dimensions cannot forge an irregular lookup table into the unsafe parallel path"
+    );
+    for pattern in ["RGGB", "BGGR", "GBRG", "GRBG"] {
+      assert!(is_parallel_bayer(&CFA::new(pattern)));
+    }
+
+    let mosaic = synthetic_mosaic(12, 12);
+    let rgb = PPGDemosaic::new().demosaic(&mosaic, &xtrans, &PlaneColor::new("RGB"), mosaic.rect());
+    assert!(rgb.pixels().iter().flatten().all(|value| value.is_finite()));
   }
 
   fn assert_region_bit_identical(mosaic: &PixF32, cfa: &CFA, colors: &PlaneColor, roi: Rect, region: Rect, context: &str) {

@@ -407,7 +407,7 @@ where
     self.data.iter().flatten().copied().collect::<Vec<T>>()
   }
 
-  pub fn data_ptr(&self) -> Color2DPtr<T, N> {
+  pub fn data_mut_ptr(&mut self) -> Color2DPtr<T, N> {
     Color2DPtr::new(self)
   }
 
@@ -517,7 +517,7 @@ where
 
 #[derive(Clone, Debug)]
 pub struct Color2DPtr<T, const N: usize> {
-  ptr: *const [T; N],
+  ptr: *mut T,
   pub width: usize,
   pub height: usize,
 }
@@ -525,34 +525,51 @@ impl<T, const N: usize> Color2DPtr<T, N>
 where
   T: Copy + Clone,
 {
-  fn new(orig: &Color2D<T, N>) -> Self {
+  fn new(orig: &mut Color2D<T, N>) -> Self {
     Self {
-      ptr: orig.data.as_slice().as_ptr(),
+      ptr: orig.data.as_mut_ptr().cast::<T>(),
       width: orig.width,
       height: orig.height,
     }
   }
 
-  /// Gets a pixel through the shared raw pointer.
+  /// Copies one component through the shared raw pointer.
   ///
   /// # Safety
   ///
-  /// `row` must be less than `height`, and `col` must be less than `width`.
-  /// The source [`Color2D`] allocation must remain alive and must not move or
-  /// alias a mutable access for the lifetime of the returned reference.
+  /// `row`, `col`, and `component` must be in bounds. The source [`Color2D`]
+  /// allocation must remain alive and must not move. No thread may write the
+  /// same component while this read executes; writes to distinct components
+  /// are permitted.
   #[inline(always)]
-  pub unsafe fn at(&self, row: usize, col: usize) -> &[T; N] {
+  pub unsafe fn read_component(&self, row: usize, col: usize, component: usize) -> T {
     unsafe {
-      debug_assert!(row < self.height && col < self.width);
-      &*self.ptr.add(row * self.width + col)
+      debug_assert!(row < self.height && col < self.width && component < N);
+      self.ptr.add((row * self.width + col) * N + component).read()
+    }
+  }
+
+  /// Writes one component through the raw pointer.
+  ///
+  /// # Safety
+  ///
+  /// `row`, `col`, and `component` must be in bounds. The source [`Color2D`]
+  /// allocation must remain alive and must not move. No other thread may read
+  /// or write the same component while this write executes.
+  #[inline(always)]
+  pub unsafe fn write_component(&self, row: usize, col: usize, component: usize, value: T) {
+    unsafe {
+      debug_assert!(row < self.height && col < self.width && component < N);
+      self.ptr.add((row * self.width + col) * N + component).write(value);
     }
   }
 }
 
-// SAFETY: Color2DPtr only exposes shared references. Sending shared access
-// across threads is valid only when the element type itself is Sync. Callers
-// remain responsible for the aliasing contract documented on `at`.
-unsafe impl<T: Sync, const N: usize> Sync for Color2DPtr<T, N> {}
+// SAFETY: every dereference remains behind an unsafe method whose caller must
+// guarantee that concurrent writes are disjoint from all reads and writes.
+// Sharing the handle is valid only when the copied element can itself cross
+// and be referenced across threads.
+unsafe impl<T: Send + Sync, const N: usize> Sync for Color2DPtr<T, N> {}
 
 #[macro_export]
 macro_rules! alloc_image_f32_plain {
