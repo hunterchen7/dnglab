@@ -83,6 +83,32 @@ impl BitPump for MockPump {
 }
 
 impl HuffTable {
+  pub(crate) fn validate_code_lengths(bits: &[u32; 17]) -> Result<usize, String> {
+    let mut available_codes = 1_usize;
+    let mut symbol_count = 0_usize;
+    for code_length in 1..=16 {
+      available_codes = available_codes
+        .checked_mul(2)
+        .ok_or_else(|| "huffman: code-space calculation overflowed".to_string())?;
+      let count = usize::try_from(bits[code_length]).map_err(|_| "huffman: symbol count does not fit usize".to_string())?;
+      if count > available_codes {
+        return Err(format!(
+          "huffman: oversubscribed code lengths at {} bits ({} codes, {} available)",
+          code_length, count, available_codes
+        ));
+      }
+      available_codes -= count;
+      symbol_count = symbol_count.checked_add(count).ok_or_else(|| "huffman: symbol count overflowed".to_string())?;
+    }
+    if symbol_count == 0 {
+      return Err("huffman: table has no symbols".to_string());
+    }
+    if symbol_count > 256 {
+      return Err(format!("huffman: table has {symbol_count} symbols but only 256 values"));
+    }
+    Ok(symbol_count)
+  }
+
   pub fn empty() -> HuffTable {
     HuffTable {
       bits: [0; 17],
@@ -116,6 +142,11 @@ impl HuffTable {
   }
 
   pub fn initialize(&mut self) -> Result<(), String> {
+    let symbol_count = Self::validate_code_lengths(&self.bits)?;
+    if symbol_count > self.huffval.len() {
+      return Err(format!("huffman: table has {} symbols but only {} values", symbol_count, self.huffval.len()));
+    }
+
     // Find out the max code length and allocate a table with that size
     self.nbits = 16;
     for i in 0..16 {
@@ -125,6 +156,7 @@ impl HuffTable {
       self.nbits -= 1;
     }
     self.hufftable = vec![(0, 0, 0); 1 << self.nbits];
+    self.decodecache.fill(None);
 
     // Fill in the table itself
     let mut h = 0;
@@ -240,5 +272,17 @@ impl fmt::Debug for HuffTable {
     } else {
       write!(f, "HuffTable {{ uninitialized }}")
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn oversubscribed_code_lengths_return_an_error() {
+    let mut bits = [0_u32; 17];
+    bits[1] = 3;
+    assert!(HuffTable::new(bits, [0_u32; 256], false).is_err());
   }
 }

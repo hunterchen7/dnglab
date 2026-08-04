@@ -340,6 +340,33 @@ impl<'a> ByteStream<'a> {
     self.pos
   }
 
+  /// Read one byte without advancing past the end of the stream.
+  #[inline(always)]
+  pub fn try_get_u8(&mut self) -> Option<u8> {
+    let val = self.buffer.get(self.pos).copied()?;
+    self.pos += 1;
+    Some(val)
+  }
+
+  /// Read one 16-bit value without advancing past the end of the stream.
+  #[inline(always)]
+  pub fn try_get_u16(&mut self) -> Option<u16> {
+    let end = self.pos.checked_add(2)?;
+    let bytes = self.buffer.get(self.pos..end)?;
+    let val = self.endian.read_u16(bytes, 0);
+    self.pos = end;
+    Some(val)
+  }
+
+  /// Borrow and consume exactly `n` bytes, or leave the stream unchanged.
+  #[inline(always)]
+  pub fn try_take_bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+    let end = self.pos.checked_add(n)?;
+    let bytes = self.buffer.get(self.pos..end)?;
+    self.pos = end;
+    Some(bytes)
+  }
+
   #[inline(always)]
   pub fn peek_u8(&self) -> u8 {
     self.buffer[self.pos]

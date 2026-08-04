@@ -24,6 +24,19 @@ fn m(marker: Marker) -> u8 {
   marker as u8
 }
 
+fn read_u8(input: &mut ByteStream<'_>, context: &str) -> Result<u8, String> {
+  input.try_get_u8().ok_or_else(|| format!("ljpeg: truncated {context}"))
+}
+
+fn read_segment<'a>(input: &mut ByteStream<'a>, name: &str) -> Result<ByteStream<'a>, String> {
+  let length = input.try_get_u16().ok_or_else(|| format!("ljpeg: truncated {name} length"))? as usize;
+  let payload_length = length.checked_sub(2).ok_or_else(|| format!("ljpeg: invalid {name} length {length}"))?;
+  let payload = input
+    .try_take_bytes(payload_length)
+    .ok_or_else(|| format!("ljpeg: truncated {name} segment (declared {length} bytes)"))?;
+  Ok(ByteStream::new(payload, Endian::Big))
+}
+
 #[derive(Debug, Copy, Clone)]
 struct JpegComponentInfo {
   // These values are fixed over the whole image, read from the SOF marker.
@@ -61,35 +74,56 @@ impl SOFInfo {
   }
 
   fn parse_sof(&mut self, input: &mut ByteStream) -> Result<(), String> {
-    let header_length = input.get_u16() as usize;
-    self.precision = input.get_u8() as usize;
-    self.height = input.get_u16() as usize;
-    self.width = input.get_u16() as usize;
-    self.cps = input.get_u8() as usize;
+    let mut segment = read_segment(input, "SOF")?;
+    let payload_length = segment.remaining_bytes();
+    let precision = read_u8(&mut segment, "SOF precision")? as usize;
+    let height = segment.try_get_u16().ok_or_else(|| "ljpeg: truncated SOF height".to_string())? as usize;
+    let width = segment.try_get_u16().ok_or_else(|| "ljpeg: truncated SOF width".to_string())? as usize;
+    let cps = read_u8(&mut segment, "SOF component count")? as usize;
 
-    if self.precision > 16 {
-      return Err("ljpeg: More than 16 bits per channel is not supported.".to_string());
+    if !(1..=16).contains(&precision) {
+      return Err(format!("ljpeg: invalid sample precision {precision}"));
     }
-    if self.cps > 4 || self.cps < 1 {
+    if width == 0 || height == 0 {
+      return Err(format!("ljpeg: invalid frame dimensions {width}x{height}"));
+    }
+    if !(1..=4).contains(&cps) {
       return Err("ljpeg: Only from 1 to 4 components are supported.".to_string());
     }
-    if header_length != 8 + self.cps * 3 {
+    let expected_payload_length = 6 + cps * 3;
+    if payload_length != expected_payload_length {
       return Err("ljpeg: Header size mismatch.".to_string());
     }
 
-    for i in 0..self.cps {
-      let id = input.get_u8() as usize;
-      let subs = input.get_u8() as usize;
-      input.get_u8(); // Skip info about quantized
+    let mut components = Vec::with_capacity(cps);
+    let mut component_ids = [false; 256];
+    for i in 0..cps {
+      let id = read_u8(&mut segment, "SOF component identifier")? as usize;
+      let sampling = read_u8(&mut segment, "SOF sampling factors")? as usize;
+      let _quantization_table = read_u8(&mut segment, "SOF quantization selector")?;
+      if component_ids[id] {
+        return Err(format!("ljpeg: duplicate component identifier {id}"));
+      }
+      component_ids[id] = true;
+      let super_v = sampling & 0xf;
+      let super_h = sampling >> 4;
+      if !(1..=4).contains(&super_h) || !(1..=4).contains(&super_v) {
+        return Err(format!("ljpeg: invalid sampling factors {super_h}x{super_v} for component {id}"));
+      }
 
-      self.components.push(JpegComponentInfo {
+      components.push(JpegComponentInfo {
         id,
         index: i,
         dc_tbl_num: 0,
-        super_v: subs & 0xf,
-        super_h: subs >> 4,
+        super_v,
+        super_h,
       });
     }
+    self.width = width;
+    self.height = height;
+    self.cps = cps;
+    self.precision = precision;
+    self.components = components;
     Ok(())
   }
 
@@ -97,28 +131,50 @@ impl SOFInfo {
     if self.width == 0 {
       return Err("ljpeg: Trying to parse SOS before SOF".to_string());
     }
-    input.get_u16(); //skip header length
-    let soscps = input.get_u8() as usize;
+    let mut segment = read_segment(input, "SOS")?;
+    let payload_length = segment.remaining_bytes();
+    let soscps = read_u8(&mut segment, "SOS component count")? as usize;
     if self.cps != soscps {
       return Err("ljpeg: component number mismatch in SOS".to_string());
     }
-    for cs in 0..self.cps {
+    if payload_length != 4 + soscps * 2 {
+      return Err("ljpeg: SOS header size mismatch".to_string());
+    }
+    let mut selected_components = vec![false; self.cps];
+    for component_order in 0..self.cps {
       // At least some MOS cameras have this broken
-      let readcs = input.get_u8() as usize;
-      let cs = if self.csfix { cs } else { readcs };
-      let component = match self.components.iter_mut().find(|&&mut c| c.id == cs) {
-        Some(val) => val,
-        None => return Err(format!("ljpeg: invalid component selector {}", cs)),
-      };
-      let td = (input.get_u8() as usize) >> 4;
+      let read_selector = read_u8(&mut segment, "SOS component selector")? as usize;
+      let selector = if self.csfix { component_order } else { read_selector };
+      let component_index = self
+        .components
+        .iter()
+        .position(|component| component.id == selector)
+        .ok_or_else(|| format!("ljpeg: invalid component selector {selector}"))?;
+      if selected_components[component_index] {
+        return Err(format!("ljpeg: duplicate component selector {selector}"));
+      }
+      selected_components[component_index] = true;
+      let table_selectors = read_u8(&mut segment, "SOS Huffman table selectors")? as usize;
+      let td = table_selectors >> 4;
+      let ta = table_selectors & 0xf;
       if td > 3 {
         return Err("ljpeg: Invalid Huffman table selection".to_string());
       }
-      component.dc_tbl_num = td;
+      if ta != 0 {
+        return Err(format!("ljpeg: lossless scan selects unsupported AC Huffman table {ta}"));
+      }
+      self.components[component_index].dc_tbl_num = td;
     }
-    let pred = input.get_u8() as usize;
-    input.get_u8(); // Se + Ah Not used in LJPEG
-    let pt = (input.get_u8() as usize) & 0xf; // Point Transform
+    let pred = read_u8(&mut segment, "SOS predictor")? as usize;
+    let spectral_end = read_u8(&mut segment, "SOS spectral end")?;
+    let successive_approximation = read_u8(&mut segment, "SOS successive approximation")? as usize;
+    let successive_high = successive_approximation >> 4;
+    if spectral_end != 0 || successive_high != 0 {
+      return Err(format!(
+        "ljpeg: lossless scan requires Se=0 and Ah=0, got Se={spectral_end} and Ah={successive_high}"
+      ));
+    }
+    let pt = successive_approximation & 0xf;
     Ok((pred, pt))
   }
 }
@@ -190,13 +246,18 @@ impl<'a> LjpegDecompressor<'a> {
     let mut dht_init = [false; 4];
     let mut dht_bits = [[0_u32; 17]; 4];
     let mut dht_huffval = [[0_u32; 256]; 4];
+    let mut saw_sof = false;
     let pred;
     let pt;
     loop {
       let marker = LjpegDecompressor::get_next_marker(&mut input, true)?;
       if marker == m(Marker::SOF3) {
         // Start of the frame, giving us the basic info
+        if saw_sof {
+          return Err("ljpeg: duplicate SOF marker".to_string());
+        }
         sof.parse_sof(&mut input)?;
+        saw_sof = true;
         if sof.precision > 16 || sof.precision < 10 {
           return Err(format!("ljpeg: sof.precision {}", sof.precision));
         }
@@ -214,6 +275,61 @@ impl<'a> LjpegDecompressor<'a> {
         return Err("ljpeg: reached EOI before SOS".to_string());
       } else if marker == m(Marker::DQT) {
         return Err("ljpeg: not a valid raw file, found DQT".to_string());
+      } else if matches!(marker, 0xe0..=0xef | 0xfe) {
+        // APPn and COM are length-delimited. Consume them exactly so an 0xff
+        // byte in metadata cannot masquerade as a structural JPEG marker.
+        let _segment = read_segment(&mut input, if marker == 0xfe { "COM" } else { "APP" })?;
+      } else {
+        return Err(format!("ljpeg: unsupported marker 0x{marker:02x} before SOS"));
+      }
+    }
+
+    if pt >= sof.precision {
+      return Err(format!("ljpeg: point transform {pt} must be smaller than sample precision {}", sof.precision));
+    }
+    let primary_sampling = (sof.components[0].super_h, sof.components[0].super_v);
+    match primary_sampling {
+      (1, 1) => {
+        if sof.components.iter().any(|component| component.super_h != 1 || component.super_v != 1) {
+          return Err("ljpeg: non-subsampled scans require 1x1 sampling on every component".to_string());
+        }
+        match pred {
+          1..=7 => {}
+          8 if sof.cps == 1 && sof.width.is_multiple_of(2) => {}
+          8 => return Err("ljpeg: predictor 8 requires one component and an even frame width".to_string()),
+          _ => return Err(format!("ljpeg: invalid predictor {pred} for a non-subsampled scan")),
+        }
+      }
+      (2, 1) | (2, 2) => {
+        if pred != 1 {
+          return Err(format!(
+            "ljpeg: {}x{} sampling only supports predictor 1, got {pred}",
+            primary_sampling.0, primary_sampling.1
+          ));
+        }
+        if sof.cps != 3 || sof.components[1..].iter().any(|component| component.super_h != 1 || component.super_v != 1) {
+          return Err(format!(
+            "ljpeg: {}x{} sampling requires exactly three components with 1x1 chroma sampling",
+            primary_sampling.0, primary_sampling.1
+          ));
+        }
+        if !sof.width.is_multiple_of(2) || (primary_sampling == (2, 2) && !sof.height.is_multiple_of(2)) {
+          return Err(format!(
+            "ljpeg: invalid {}x{} subsampled frame dimensions {}x{}",
+            primary_sampling.0, primary_sampling.1, sof.width, sof.height
+          ));
+        }
+      }
+      (super_h, super_v) => {
+        return Err(format!("ljpeg: unsupported primary sampling factors {super_h}x{super_v}"));
+      }
+    }
+    for component in &sof.components {
+      if !dht_init[component.dc_tbl_num] {
+        return Err(format!(
+          "ljpeg: component {} selects missing DC Huffman table {}",
+          component.id, component.dc_tbl_num
+        ));
       }
     }
 
@@ -254,11 +370,11 @@ impl<'a> LjpegDecompressor<'a> {
 
   fn get_next_marker(input: &mut ByteStream, allowskip: bool) -> Result<u8, String> {
     if !allowskip {
-      let fill = input.get_u8();
+      let fill = read_u8(input, "marker prefix")?;
       if fill != m(Marker::Fill) {
         return Err(format!("ljpeg get_next_marker() (noskip) expected fill marker 0XFF but got 0x{:X}", fill));
       }
-      let mark = input.get_u8();
+      let mark = read_u8(input, "marker code")?;
       if mark == m(Marker::Stuff) || mark == m(Marker::Fill) {
         return Err(format!(
           "ljpeg get_next_marker() (noskip) expected marker but found STUFF or FILL (0x{:X})",
@@ -269,45 +385,47 @@ impl<'a> LjpegDecompressor<'a> {
     }
     input.skip_to_marker()?;
 
-    Ok(input.get_u8())
+    read_u8(input, "marker code")
   }
 
   fn parse_dht(input: &mut ByteStream, init: &mut [bool; 4], bits: &mut [[u32; 17]; 4], huffval: &mut [[u32; 256]; 4]) -> Result<(), String> {
-    let mut length = (input.get_u16() as usize) - 2;
+    let mut segment = read_segment(input, "DHT")?;
 
-    while length > 0 {
-      let b = input.get_u8() as usize;
+    while segment.remaining_bytes() > 0 {
+      if segment.remaining_bytes() < 17 {
+        return Err("ljpeg: truncated DHT table header".to_string());
+      }
+      let b = read_u8(&mut segment, "DHT table selector")? as usize;
       let tc = b >> 4;
       let th = b & 0xf;
 
       if tc != 0 {
-        return Err("ljpeg: unsuported table class in DHT".to_string());
+        return Err("ljpeg: unsupported table class in DHT".to_string());
       }
       if th > 3 {
-        return Err(format!("ljpeg: unsuported table id {}", th));
+        return Err(format!("ljpeg: unsupported table id {th}"));
       }
 
-      let mut acc: usize = 0;
+      let mut table_bits = [0_u32; 17];
       for i in 0..16 {
-        bits[th][i + 1] = input.get_u8() as u32;
-        acc += bits[th][i + 1] as usize;
+        table_bits[i + 1] = read_u8(&mut segment, "DHT code-length counts")? as u32;
       }
-      bits[th][0] = 0;
-
-      if acc > 256 {
-        return Err("ljpeg: invalid DHT table".to_string());
+      let symbol_count = HuffTable::validate_code_lengths(&table_bits).map_err(|error| format!("ljpeg: invalid DHT table {th}: {error}"))?;
+      if segment.remaining_bytes() < symbol_count {
+        return Err(format!("ljpeg: truncated DHT table {th} values"));
       }
 
-      if length < 1 + 16 + acc {
-        return Err("ljpeg: invalid DHT table length".to_string());
+      let mut table_values = [0_u32; 256];
+      for value in table_values.iter_mut().take(symbol_count) {
+        *value = read_u8(&mut segment, "DHT values")? as u32;
+        if *value > 16 {
+          return Err(format!("ljpeg: invalid lossless difference category {} in DHT table {th}", *value));
+        }
       }
 
-      for i in 0..acc {
-        huffval[th][i] = input.get_u8() as u32;
-      }
-
+      bits[th] = table_bits;
+      huffval[th] = table_values;
       init[th] = true;
-      length -= 1 + 16 + acc;
     }
 
     Ok(())
@@ -441,5 +559,201 @@ impl<'a> LjpegDecompressor<'a> {
   }
   pub fn components(&self) -> usize {
     self.sof.components.len()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::ljpeg92::LjpegCompressor;
+  use std::panic::{AssertUnwindSafe, catch_unwind};
+
+  fn encoded_fixture() -> Vec<u8> {
+    encoded_fixture_with_components(1)
+  }
+
+  fn encoded_fixture_with_components(components: usize) -> Vec<u8> {
+    encoded_fixture_with_shape(9, 7, components)
+  }
+
+  fn encoded_fixture_with_shape(width: usize, height: usize, components: usize) -> Vec<u8> {
+    let samples: Vec<u16> = (0..width * height * components).map(|index| (4000 + index * 13) as u16).collect();
+    LjpegCompressor::new(&samples, width, height, components, 16, 4, 0, 0)
+      .expect("valid lossless JPEG fixture")
+      .encode()
+      .expect("fixture encodes")
+  }
+
+  fn marker_offset(jpeg: &[u8], marker: Marker) -> usize {
+    let marker = m(marker);
+    jpeg
+      .windows(2)
+      .position(|bytes| bytes == [m(Marker::Fill), marker])
+      .unwrap_or_else(|| panic!("fixture does not contain marker {marker:x}"))
+  }
+
+  fn assert_parse_error_without_panic(jpeg: &[u8]) {
+    let outcome = catch_unwind(AssertUnwindSafe(|| LjpegDecompressor::new(jpeg)));
+    assert!(outcome.is_ok(), "parser panicked for {} input bytes", jpeg.len());
+    assert!(outcome.expect("panic checked").is_err(), "malformed fixture unexpectedly parsed");
+  }
+
+  #[test]
+  fn every_encoded_stream_prefix_is_panic_free() {
+    let jpeg = encoded_fixture();
+    let decoder = LjpegDecompressor::new(&jpeg).expect("complete fixture parses");
+    let entropy_offset = jpeg.len() - decoder.buffer.len();
+    // Native tests cover the complete stream. Under Miri, reparsing every
+    // entropy byte would rebuild the 8K-entry decode cache for each prefix;
+    // the parser boundary ends at `entropy_offset`, so stop there.
+    let final_prefix = if cfg!(miri) { entropy_offset } else { jpeg.len() };
+
+    for end in 0..=final_prefix {
+      let outcome = catch_unwind(AssertUnwindSafe(|| LjpegDecompressor::new(&jpeg[..end])));
+      assert!(outcome.is_ok(), "parser panicked for prefix ending at byte {end}");
+      if end < entropy_offset {
+        assert!(outcome.expect("panic checked").is_err(), "truncated header prefix ending at byte {end} parsed");
+      }
+    }
+  }
+
+  #[test]
+  fn truncated_markers_and_segments_return_errors() {
+    assert_parse_error_without_panic(&[0xff]);
+    assert_parse_error_without_panic(&[0xff, 0xd8, 0xff, 0xc3, 0x00, 0x0b, 0x10]);
+    assert_parse_error_without_panic(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x00]);
+    assert_parse_error_without_panic(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x01]);
+    assert_parse_error_without_panic(&[0xff, 0xd8, 0xff, 0xe1, 0x00, 0x08, 0xff]);
+  }
+
+  #[test]
+  fn invalid_precision_and_point_transform_return_errors() {
+    let mut invalid_precision = encoded_fixture();
+    let sof = marker_offset(&invalid_precision, Marker::SOF3);
+    invalid_precision[sof + 4] = 0;
+    assert_parse_error_without_panic(&invalid_precision);
+
+    let mut invalid_transform = encoded_fixture();
+    let sof = marker_offset(&invalid_transform, Marker::SOF3);
+    invalid_transform[sof + 4] = 10;
+    let sos = marker_offset(&invalid_transform, Marker::SOS);
+    let components = invalid_transform[sos + 4] as usize;
+    invalid_transform[sos + 7 + components * 2] = 10;
+    assert_parse_error_without_panic(&invalid_transform);
+  }
+
+  #[test]
+  fn missing_selected_huffman_table_returns_an_error() {
+    let mut jpeg = encoded_fixture();
+    let sos = marker_offset(&jpeg, Marker::SOS);
+    jpeg[sos + 6] = 0x10;
+    assert_parse_error_without_panic(&jpeg);
+  }
+
+  #[test]
+  fn invalid_lossless_scan_parameters_return_errors() {
+    let jpeg = encoded_fixture();
+    let sos = marker_offset(&jpeg, Marker::SOS);
+    let components = jpeg[sos + 4] as usize;
+    let predictor_offset = sos + 5 + components * 2;
+
+    for predictor in [0, 9, 255] {
+      let mut invalid = jpeg.clone();
+      invalid[predictor_offset] = predictor;
+      assert_parse_error_without_panic(&invalid);
+    }
+
+    let mut odd_hasselblad = jpeg.clone();
+    odd_hasselblad[predictor_offset] = 8;
+    assert_parse_error_without_panic(&odd_hasselblad);
+
+    let mut multicomponent_hasselblad = encoded_fixture_with_components(3);
+    let multicomponent_sos = marker_offset(&multicomponent_hasselblad, Marker::SOS);
+    let components = multicomponent_hasselblad[multicomponent_sos + 4] as usize;
+    multicomponent_hasselblad[multicomponent_sos + 5 + components * 2] = 8;
+    assert_parse_error_without_panic(&multicomponent_hasselblad);
+
+    let mut ac_table = jpeg.clone();
+    ac_table[sos + 6] = 0x01;
+    assert_parse_error_without_panic(&ac_table);
+
+    let mut spectral_end = jpeg.clone();
+    spectral_end[predictor_offset + 1] = 1;
+    assert_parse_error_without_panic(&spectral_end);
+
+    let mut successive_high = jpeg.clone();
+    successive_high[predictor_offset + 2] = 0x10;
+    assert_parse_error_without_panic(&successive_high);
+
+    let mut subsampled_predictor = encoded_fixture_with_components(3);
+    let sof = marker_offset(&subsampled_predictor, Marker::SOF3);
+    subsampled_predictor[sof + 11] = 0x21;
+    let sos = marker_offset(&subsampled_predictor, Marker::SOS);
+    let components = subsampled_predictor[sos + 4] as usize;
+    subsampled_predictor[sos + 5 + components * 2] = 2;
+    assert_parse_error_without_panic(&subsampled_predictor);
+  }
+
+  #[test]
+  fn app_and_comment_payload_markers_are_not_parsed_as_structure() {
+    let jpeg = encoded_fixture();
+    let mut wrapped = Vec::with_capacity(jpeg.len() + 20);
+    wrapped.extend_from_slice(&jpeg[..2]);
+    wrapped.extend_from_slice(&[0xff, 0xe1, 0x00, 0x08, 0x12, 0xff, 0xc3, 0x00, 0xff, 0xda]);
+    wrapped.extend_from_slice(&[0xff, 0xfe, 0x00, 0x08, 0x34, 0xff, 0xc4, 0x00, 0xff, 0xd9]);
+    wrapped.extend_from_slice(&jpeg[2..]);
+
+    let expected_decoder = LjpegDecompressor::new(&jpeg).expect("plain fixture parses");
+    let actual_decoder = LjpegDecompressor::new(&wrapped).expect("metadata-wrapped fixture parses");
+    let mut expected = vec![0_u16; expected_decoder.width() * expected_decoder.height()];
+    let mut actual = vec![0_u16; actual_decoder.width() * actual_decoder.height()];
+    let expected_width = expected_decoder.width();
+    let expected_height = expected_decoder.height();
+    expected_decoder
+      .decode(&mut expected, 0, expected_width, expected_width, expected_height, false)
+      .expect("plain fixture decodes");
+    actual_decoder
+      .decode(&mut actual, 0, expected_width, expected_width, expected_height, false)
+      .expect("metadata-wrapped fixture decodes");
+    assert_eq!(actual, expected);
+  }
+
+  #[test]
+  fn hasselblad_decode_rejects_bad_output_geometry_without_panicking() {
+    let mut jpeg = encoded_fixture_with_shape(8, 4, 1);
+    let sos = marker_offset(&jpeg, Marker::SOS);
+    let components = jpeg[sos + 4] as usize;
+    jpeg[sos + 5 + components * 2] = 8;
+    let decoder = LjpegDecompressor::new(&jpeg).expect("even single-component predictor-8 header parses");
+
+    for (output_len, width, height) in [(0, 0, 0), (7, 7, 1), (7, 8, 1), (8 * 5, 8, 5)] {
+      let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let mut output = vec![0_u16; output_len];
+        decoder.decode(&mut output, 0, width, width, height, false)
+      }));
+      assert!(
+        outcome.is_ok(),
+        "predictor-8 decode panicked for output length {output_len}, width {width}, height {height}"
+      );
+      assert!(outcome.expect("panic checked").is_err());
+    }
+  }
+
+  #[test]
+  fn invalid_sampling_geometry_returns_an_error() {
+    let mut zero_sampling = encoded_fixture();
+    let sof = marker_offset(&zero_sampling, Marker::SOF3);
+    zero_sampling[sof + 11] = 0x10;
+    assert_parse_error_without_panic(&zero_sampling);
+
+    let mut underspecified_subsampling = encoded_fixture();
+    let sof = marker_offset(&underspecified_subsampling, Marker::SOF3);
+    underspecified_subsampling[sof + 11] = 0x21;
+    assert_parse_error_without_panic(&underspecified_subsampling);
+
+    let mut inconsistent_secondary = encoded_fixture_with_components(3);
+    let sof = marker_offset(&inconsistent_secondary, Marker::SOF3);
+    inconsistent_secondary[sof + 14] = 0x21;
+    assert_parse_error_without_panic(&inconsistent_secondary);
   }
 }

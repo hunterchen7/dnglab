@@ -444,6 +444,14 @@ pub fn decode_ljpeg_422(ljpeg: &LjpegDecompressor, out: &mut [u16], width: usize
 }
 
 pub fn decode_hasselblad(ljpeg: &LjpegDecompressor, out: &mut [u16], width: usize) -> Result<(), String> {
+  if width == 0 || width != ljpeg.sof.width || !width.is_multiple_of(2) || !out.len().is_multiple_of(width) || out.len() / width > ljpeg.sof.height {
+    return Err(format!(
+      "ljpeg: invalid Hasselblad output geometry: frame {}x{}, output width {width}, {} samples",
+      ljpeg.sof.width,
+      ljpeg.sof.height,
+      out.len()
+    ));
+  }
   // Pixels are packed two at a time, not like LJPEG:
   // [p1_length_as_huffman][p2_length_as_huffman][p0_diff_with_length][p1_diff_with_length]|NEXT PIXELS
   let mut pump = BitPumpMSB32::new(ljpeg.buffer);
@@ -583,7 +591,7 @@ mod tests {
   }
 
   #[test]
-  fn sony_arw_scatter_rejects_subsampling_on_any_component() {
+  fn ljpeg_parser_rejects_inconsistent_component_subsampling() {
     let width = 5;
     let height = 4;
     let mut jpeg = encoded_fixture(width, height, 1);
@@ -591,13 +599,8 @@ mod tests {
     // SOF3 component records are three bytes (id, sampling, table). Keep
     // component 0 canonical but give component 1 horizontal subsampling.
     jpeg[sof + 14] = 0x21;
-    let decoder = LjpegDecompressor::new(&jpeg).expect("modified header still parses");
-
-    assert!(!decoder.supports_sony_arw_scatter(width * 2, height * 2));
-    let mut legacy = vec![0; width * height * 4];
-    decoder
-      .decode(&mut legacy, 0, width * 4, width * 4, height, false)
-      .expect("legacy fallback retains its component-0 sampling behavior");
+    let error = LjpegDecompressor::new(&jpeg).expect_err("inconsistent sampling must be rejected");
+    assert!(error.contains("1x1 sampling"));
   }
 
   #[test]
