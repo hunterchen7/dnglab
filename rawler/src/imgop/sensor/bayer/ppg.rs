@@ -52,7 +52,7 @@ fn is_parallel_bayer(cfa: &CFA) -> bool {
 ///
 /// The PPG - Pattern Pixel Grouping - alogrithm was developed by Chuan-kai Lin
 /// Source on Internet Archive:
-/// https://web.archive.org/web/20160923211135/https://sites.google.com/site/chklin/demosaic/
+/// <https://web.archive.org/web/20160923211135/https://sites.google.com/site/chklin/demosaic/>
 ///
 /// This is a simple algorithm but provides acceptable results.
 ///
@@ -112,7 +112,7 @@ impl PPGDemosaic {
   /// same rectangle of a full-frame [`Demosaic::demosaic`] run over `roi`.
   ///
   /// Every PPG pass is a pure per-pixel function of the original Bayer plane
-  /// with dependency radius at most [`PPG_HALO`], so extracting the region
+  /// with dependency radius at most `PPG_HALO`, so extracting the region
   /// dilated by that halo (clamped to the frame) and re-running the passes
   /// with FRAME-GLOBAL border/interior classification reproduces the
   /// full-frame result exactly:
