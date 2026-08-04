@@ -360,6 +360,40 @@ impl<'a> LjpegDecompressor<'a> {
     }
   }
 
+  /// Whether this stream can use Sony's direct four-component-to-Bayer tile
+  /// scatter while retaining the behavior of the ordinary LJPEG decoder.
+  pub(crate) fn supports_sony_arw_scatter(&self, output_width: usize, output_height: usize) -> bool {
+    output_width > 0
+      && output_height > 0
+      && output_width.is_multiple_of(2)
+      && output_height.is_multiple_of(2)
+      && self.components() == 4
+      && self.sof.components.iter().all(|component| component.super_h == 1 && component.super_v == 1)
+      && matches!(self.predictor, 1..=7)
+      && self
+        .sof
+        .width
+        .checked_mul(self.components())
+        .zip(output_width.checked_mul(2))
+        .is_some_and(|(source_width, decoded_width)| source_width >= decoded_width)
+      && self.sof.height >= output_height / 2
+  }
+
+  /// Decode a compatible Sony tiled-ARW stream directly into its 2x2 Bayer
+  /// expansion. `lines` must describe one disjoint output tile.
+  pub(crate) fn decode_sony_arw<'out>(
+    &self,
+    lines: impl crate::decompressors::LineIteratorMut<'out, u16>,
+    output_width: usize,
+    output_height: usize,
+    dummy: bool,
+  ) -> Result<(), String> {
+    if dummy {
+      return Ok(());
+    }
+    decode_sony_arw_scattered(self, lines, output_width, output_height)
+  }
+
   pub fn decode_leaf(&self, width: usize, height: usize) -> Result<PixU16, String> {
     let mut offsets = vec![0_usize; 1];
     let mut input = ByteStream::new(self.buffer, Endian::Big);

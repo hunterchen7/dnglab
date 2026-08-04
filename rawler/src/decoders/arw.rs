@@ -1,5 +1,6 @@
 use std::cmp;
 use std::io::Cursor;
+use std::marker::PhantomData;
 
 use image::DynamicImage;
 use log::debug;
@@ -54,6 +55,115 @@ use super::ok_cfa_image;
 const SONY_E_MOUNT: &str = "e-mount";
 const SONY_A_MOUNT: &str = "a-mount";
 const SONY_LJPEG_TILE_SIZE: usize = 512;
+
+/// Shared view of the initialized output allocation while Sony tiles decode.
+///
+/// # Safety invariant
+///
+/// `base` is derived from a uniquely owned `Vec<u16>` allocation containing
+/// `len` initialized elements. The owner does not access or reallocate it
+/// until all Rayon tasks finish. Sharing this pointer is sound because the
+/// only dereferences occur through `SonyLjpegTileRowsMut`, whose unsafe
+/// constructor requires each task to own a disjoint output rectangle.
+struct SonyLjpegOutputPtr {
+  base: *mut u16,
+  len: usize,
+}
+
+// SAFETY: sharing the pointer does not itself access the allocation. Every
+// dereference additionally requires the caller to prove exclusive ownership
+// of a checked rectangle for the returned row iterator's lifetime.
+unsafe impl Sync for SonyLjpegOutputPtr {}
+
+/// Mutable rows of one strided Sony output tile.
+struct SonyLjpegTileRowsMut<'a> {
+  base: *mut u16,
+  stride: usize,
+  row_width: usize,
+  row_count: usize,
+  next_row: usize,
+  _exclusive: PhantomData<&'a mut [u16]>,
+}
+
+impl<'a> SonyLjpegTileRowsMut<'a> {
+  /// Create a checked strided view of one output rectangle.
+  ///
+  /// # Safety
+  ///
+  /// `output.base` must remain valid and aligned for `output.len` initialized
+  /// `u16` elements for `'a`. The rectangle identified by `base_row`,
+  /// `base_col`, `row_width`, and `row_count` must be exclusively owned by the
+  /// caller for `'a`; no other reference may access it. This function checks
+  /// all index arithmetic and that the rectangle is inside the allocation.
+  unsafe fn new(
+    output: &SonyLjpegOutputPtr,
+    stride: usize,
+    base_row: usize,
+    base_col: usize,
+    row_width: usize,
+    row_count: usize,
+  ) -> std::result::Result<Self, String> {
+    if stride == 0 || row_width == 0 || row_count == 0 || base_col.checked_add(row_width).is_none_or(|end| end > stride) {
+      return Err("ARW LJPEG: invalid direct-output tile dimensions".to_string());
+    }
+    let start = base_row
+      .checked_mul(stride)
+      .and_then(|offset| offset.checked_add(base_col))
+      .ok_or_else(|| "ARW LJPEG: direct-output tile start overflows".to_string())?;
+    let end = base_row
+      .checked_add(row_count - 1)
+      .and_then(|last_row| last_row.checked_mul(stride))
+      .and_then(|offset| offset.checked_add(base_col))
+      .and_then(|offset| offset.checked_add(row_width))
+      .ok_or_else(|| "ARW LJPEG: direct-output tile end overflows".to_string())?;
+    if end > output.len {
+      return Err(format!(
+        "ARW LJPEG: direct-output tile range ends at {end}, beyond output length {}",
+        output.len
+      ));
+    }
+
+    // SAFETY: the caller guarantees `base` is a valid allocation pointer and
+    // the checked `start` is within it (or one-past only when empty, which the
+    // non-zero dimensions above exclude).
+    let base = unsafe { output.base.add(start) };
+    Ok(Self {
+      base,
+      stride,
+      row_width,
+      row_count,
+      next_row: 0,
+      _exclusive: PhantomData,
+    })
+  }
+}
+
+impl<'a> Iterator for SonyLjpegTileRowsMut<'a> {
+  type Item = &'a mut [u16];
+
+  fn next(&mut self) -> Option<Self::Item> {
+    if self.next_row == self.row_count {
+      return None;
+    }
+    let row_offset = self
+      .next_row
+      .checked_mul(self.stride)
+      .expect("tile row offsets were validated by the constructor");
+    self.next_row += 1;
+    // SAFETY: `new` checked the final row end, so this row lies within the
+    // allocation. Rows have length `row_width <= stride` and distinct row
+    // indices, so every mutable slice yielded by this iterator is disjoint.
+    let row = unsafe { std::slice::from_raw_parts_mut(self.base.add(row_offset), self.row_width) };
+    Some(row)
+  }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    let remaining = self.row_count - self.next_row;
+    (remaining, Some(remaining))
+  }
+}
+
+impl ExactSizeIterator for SonyLjpegTileRowsMut<'_> {}
 
 fn checked_sony_ljpeg_grid(width: usize, height: usize, tile_width: usize, tile_height: usize, cpp: usize) -> Result<(usize, usize, usize)> {
   if width == 0 || height == 0 || tile_width == 0 || tile_height == 0 {
@@ -187,6 +297,51 @@ mod sony_ljpeg_validation_tests {
 
     let offset_error = checked_sony_ljpeg_tiles(&[0; 8], &[9], &[1], 1).expect_err("out-of-file offset must fail");
     assert!(offset_error.to_string().contains("9..10 exceeds file length 8"));
+  }
+
+  #[test]
+  fn direct_output_rows_are_disjoint_strided_and_bounded() {
+    const GUARD: usize = 3;
+    const WIDTH: usize = 5;
+    const HEIGHT: usize = 4;
+    const SENTINEL: u16 = 0xdead;
+    let stride = WIDTH + GUARD * 2;
+    let mut pixels = vec![SENTINEL; stride * HEIGHT];
+    let output = SonyLjpegOutputPtr {
+      base: pixels.as_mut_ptr(),
+      len: pixels.len(),
+    };
+
+    // SAFETY: `output` describes the uniquely borrowed `pixels` allocation;
+    // the single requested rectangle is exclusive for the iterator lifetime.
+    let rows = unsafe { SonyLjpegTileRowsMut::new(&output, stride, 0, GUARD, WIDTH, HEIGHT) }.expect("valid strided tile");
+    for (row, line) in rows.enumerate() {
+      for (column, sample) in line.iter_mut().enumerate() {
+        *sample = (row * WIDTH + column) as u16;
+      }
+    }
+
+    for (row, line) in pixels.chunks_exact(stride).enumerate() {
+      assert_eq!(&line[..GUARD], &[SENTINEL; GUARD]);
+      assert_eq!(&line[GUARD + WIDTH..], &[SENTINEL; GUARD]);
+      assert_eq!(
+        &line[GUARD..GUARD + WIDTH],
+        &[
+          (row * WIDTH) as u16,
+          (row * WIDTH + 1) as u16,
+          (row * WIDTH + 2) as u16,
+          (row * WIDTH + 3) as u16,
+          (row * WIDTH + 4) as u16
+        ]
+      );
+    }
+
+    // SAFETY: as above; this call only validates the requested bounds and
+    // returns before constructing a row pointer.
+    let error = unsafe { SonyLjpegTileRowsMut::new(&output, stride, 0, GUARD, stride - GUARD + 1, HEIGHT) }
+      .err()
+      .expect("row extending into the guard must fail");
+    assert!(error.contains("invalid direct-output tile dimensions"));
   }
 }
 
@@ -676,18 +831,18 @@ impl<'a> ArwDecoder<'a> {
       // writes a disjoint output rectangle, so the mosaic can decode per
       // tile — 140 rayon units at 33 MP instead of 10 row-strips — which
       // keeps asymmetric performance/efficiency cores busy to the end and
-      // load-balances entropy-density variation between tiles. The direct
-      // rectangle writes assume the validated 512x512 grid above, so every
-      // task owns one complete, disjoint output rectangle.
+      // load-balances entropy-density variation between tiles. The validated
+      // 512x512 grid gives every task ownership of one complete, disjoint
+      // output rectangle.
       if !dummy {
         use rayon::prelude::*;
         let mut out = crate::alloc_image_plain!(width, height, dummy);
-        // A wrapper so disjoint per-tile output rectangles can be written
-        // through one shared base pointer from the parallel iterator.
-        struct OutPtr(*mut u16);
-        unsafe impl Sync for OutPtr {}
-        let outptr = OutPtr(out.data.as_mut_ptr());
         let template = LjpegDecompressorTemplate::new(tiles[0]).map_err(RawlerError::DecoderFailed)?;
+        let output = SonyLjpegOutputPtr {
+          base: out.data.as_mut_ptr(),
+          len: out.data.len(),
+        };
+        let output = &output;
         (0..tile_count)
           .into_par_iter()
           .map(|tile| {
@@ -698,31 +853,37 @@ impl<'a> ArwDecoder<'a> {
             let cpp = 4;
             let w = 256;
             let h = 256;
-            let mut data = vec![0; h * w * cpp];
-            decompressor.decode(&mut data, 0, w * cpp, w * cpp, h, dummy)?;
-            let base_row = row * tlength;
-            let _ = &outptr;
-            for (li, line) in data.chunks_exact(1024).enumerate() {
-              // Unpack chunks of RGGB pixel data into two output lines so the
-              // first line is RGRGRG and the second one is GBGBGB.
-              let orow0 = base_row + li * 2;
-              let orow1 = orow0 + 1;
-              // SAFETY: the alignment guard proves every write lands inside
-              // this tile's private rectangle: orow1 <= base_row + 511 <
-              // height and col*512 + 511 < width, and distinct tiles cover
-              // disjoint rectangles, so no two rayon tasks alias.
-              unsafe {
-                let p0 = outptr.0.add(orow0 * width + col * twidth);
-                let p1 = outptr.0.add(orow1 * width + col * twidth);
-                for (i, chunk) in line.chunks_exact(4).enumerate() {
-                  *p0.add(i * 2) = chunk[0];
-                  *p0.add(i * 2 + 1) = chunk[1];
-                  *p1.add(i * 2) = chunk[2];
-                  *p1.add(i * 2 + 1) = chunk[3];
+            let base_row = row.checked_mul(tlength).ok_or_else(|| "ARW LJPEG: output tile row overflows".to_string())?;
+            let base_col = col.checked_mul(twidth).ok_or_else(|| "ARW LJPEG: output tile column overflows".to_string())?;
+            // SAFETY: the validated complete grid proves this rectangle is
+            // within `out`: `row < rowtiles`, `col < coltiles`, and every tile
+            // is exactly 512x512. Each parallel `tile` index is unique, so
+            // these rectangles are pairwise disjoint. `out` stays allocated
+            // and otherwise inaccessible until the collection joins.
+            let output_rows = unsafe { SonyLjpegTileRowsMut::new(output, width, base_row, base_col, twidth, tlength)? };
+            if decompressor.supports_sony_arw_scatter(twidth, tlength) {
+              decompressor.decode_sony_arw(output_rows, twidth, tlength, dummy)
+            } else {
+              // Preserve the legacy decoder and its error behavior for a
+              // noncanonical tile header rather than broadening the direct
+              // scatter contract used by ordinary LJPEG streams.
+              let mut data = vec![0; h * w * cpp];
+              decompressor.decode(&mut data, 0, w * cpp, w * cpp, h, dummy)?;
+              let mut output_lines = output_rows;
+              for packed_line in data.chunks_exact(w * cpp) {
+                let upper = output_lines
+                  .next()
+                  .ok_or_else(|| "ARW LJPEG: output tile is missing an upper row".to_string())?;
+                let lower = output_lines.next().ok_or_else(|| "ARW LJPEG: output tile is missing a lower row".to_string())?;
+                for (pixel, components) in packed_line.chunks_exact(cpp).enumerate() {
+                  upper[pixel * 2] = components[0];
+                  upper[pixel * 2 + 1] = components[1];
+                  lower[pixel * 2] = components[2];
+                  lower[pixel * 2 + 1] = components[3];
                 }
               }
+              Ok(())
             }
-            Ok(())
           })
           .collect::<std::result::Result<Vec<()>, String>>()
           .map_err(RawlerError::DecoderFailed)?;

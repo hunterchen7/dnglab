@@ -1,5 +1,6 @@
 use super::LjpegDecompressor;
 use super::huffman::*;
+use crate::decompressors::LineIteratorMut;
 use crate::pumps::BitPumpJPEG;
 use crate::pumps::BitPumpMSB32;
 
@@ -88,6 +89,137 @@ pub fn decode_ljpeg(ljpeg: &LjpegDecompressor, out: &mut [u16], x: usize, stripw
       for c in 0..ncomp {
         // Skip extra encoded differences if the ljpeg frame is wider than the output
         htable(c).huff_decode(&mut pump)?;
+      }
+    }
+  }
+
+  Ok(())
+}
+
+#[inline(always)]
+fn sony_arw_scattered_sample(rows: &[&mut [u16]], row: usize, pixel: usize, component: usize) -> u16 {
+  let line: &[u16] = rows[row * 2 + component / 2];
+  line[pixel * 2 + component % 2]
+}
+
+#[inline(always)]
+fn set_sony_arw_scattered_sample(rows: &mut [&mut [u16]], row: usize, pixel: usize, component: usize, value: u16) {
+  rows[row * 2 + component / 2][pixel * 2 + component % 2] = value;
+}
+
+/// Decode Sony's four-component 256x256 LJPEG tile representation directly
+/// into its two-row Bayer layout. The destination rows are independent tile
+/// rows, so callers do not need a contiguous temporary tile buffer.
+pub(super) fn decode_sony_arw_scattered<'out>(
+  ljpeg: &LjpegDecompressor,
+  lines: impl LineIteratorMut<'out, u16>,
+  output_width: usize,
+  output_height: usize,
+) -> Result<(), String> {
+  if output_width == 0 || output_height == 0 || !output_width.is_multiple_of(2) || !output_height.is_multiple_of(2) {
+    return Err(format!(
+      "ljpeg: Sony ARW scatter output must have even dimensions, got {}x{}",
+      output_width, output_height
+    ));
+  }
+
+  let ncomp = ljpeg.components();
+  let width = output_width
+    .checked_mul(2)
+    .ok_or_else(|| "ljpeg: Sony ARW scatter output width overflows".to_string())?;
+  let height = output_height / 2;
+  let encoded_width = output_width / 2;
+  if ncomp != 4 {
+    return Err(format!("ljpeg: Sony ARW scatter requires 4 components, got {ncomp}"));
+  }
+  if ljpeg.sof.components.iter().any(|component| component.super_h != 1 || component.super_v != 1) {
+    return Err("ljpeg: Sony ARW scatter requires 1x1 sampling for all components".to_string());
+  }
+  if !matches!(ljpeg.predictor, 1..=7) {
+    return Err(format!("ljpeg: predictor {} not supported", ljpeg.predictor));
+  }
+  if ljpeg.sof.width.checked_mul(ncomp).is_none_or(|source_width| source_width < width) || ljpeg.sof.height < height {
+    return Err(format!(
+      "ljpeg: trying to decode {}x{} into {}x{}",
+      ljpeg.sof.width, ljpeg.sof.height, width, height
+    ));
+  }
+
+  let mut rows: Vec<_> = lines.collect();
+  if rows.len() != output_height || rows.iter().any(|row| row.len() < output_width) {
+    return Err(format!(
+      "ljpeg: Sony ARW scatter destination is smaller than {} rows of {} pixels",
+      output_height, output_width
+    ));
+  }
+
+  let htable = |index: usize| -> &HuffTable { &ljpeg.dhts[ljpeg.sof.components[index].dc_tbl_num] };
+  let mut pump = BitPumpJPEG::new(ljpeg.buffer);
+  let base_prediction = 1 << (ljpeg.sof.precision - ljpeg.point_transform - 1);
+
+  let mut left = [0_u16; 4];
+  for component in 0..ncomp {
+    let value = (base_prediction + htable(component).huff_decode(&mut pump)?) as u16;
+    set_sony_arw_scattered_sample(&mut rows, 0, 0, component, value);
+    left[component] = value;
+  }
+
+  let skip_x = ljpeg.sof.width - encoded_width;
+  // The first encoded row always uses predictor 1. Keep its left samples in
+  // registers instead of rereading the scattered destination.
+  for pixel in 1..encoded_width {
+    for component in 0..ncomp {
+      let value = (left[component] as i32 + htable(component).huff_decode(&mut pump)?) as u16;
+      set_sony_arw_scattered_sample(&mut rows, 0, pixel, component, value);
+      left[component] = value;
+    }
+  }
+  for _ in 0..skip_x {
+    for component in 0..ncomp {
+      htable(component).huff_decode(&mut pump)?;
+    }
+  }
+
+  let mut upper_left = [0_u16; 4];
+  for row in 1..height {
+    // At the first pixel of every encoded row, all predictors use the first
+    // sample of the previous encoded row.
+    for component in 0..ncomp {
+      let above = sony_arw_scattered_sample(&rows, row - 1, 0, component);
+      upper_left[component] = above;
+      let value = (above as i32 + htable(component).huff_decode(&mut pump)?) as u16;
+      set_sony_arw_scattered_sample(&mut rows, row, 0, component, value);
+      left[component] = value;
+    }
+
+    for pixel in 1..encoded_width {
+      for component in 0..ncomp {
+        let a = left[component] as i32;
+        let prediction = if ljpeg.predictor == 1 {
+          a
+        } else {
+          let b = sony_arw_scattered_sample(&rows, row - 1, pixel, component) as i32;
+          let c = upper_left[component] as i32;
+          upper_left[component] = b as u16;
+          match ljpeg.predictor {
+            2 => b,
+            3 => c,
+            4 => a + b - c,
+            5 => a + ((b - c) >> 1),
+            6 => b + ((a - c) >> 1),
+            7 => (a + b) >> 1,
+            _ => unreachable!("predictor validated above"),
+          }
+        };
+
+        let value = (prediction + htable(component).huff_decode(&mut pump)?) as u16;
+        set_sony_arw_scattered_sample(&mut rows, row, pixel, component, value);
+        left[component] = value;
+      }
+    }
+    for _ in 0..skip_x {
+      for component in 0..ncomp {
+        htable(component).huff_decode(&mut pump)?;
       }
     }
   }
@@ -357,4 +489,132 @@ pub fn decode_leaf_strip(src: &[u8], out: &mut [u16], width: usize, height: usiz
   }
 
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::ljpeg92::LjpegCompressor;
+
+  fn encoded_fixture(width: usize, height: usize, predictor: usize) -> Vec<u8> {
+    let samples: Vec<u16> = (0..width * height * 4)
+      .map(|index| {
+        let row = index / (width * 4);
+        let col = (index / 4) % width;
+        let component = index % 4;
+        (7000 + row * 37 + col * 11 + component * 101 + (row * col) % 23) as u16
+      })
+      .collect();
+    LjpegCompressor::new(&samples, width, height, 4, 16, predictor as u8, 0, 0)
+      .expect("valid Sony-shaped LJPEG fixture")
+      .encode()
+      .expect("fixture encodes")
+  }
+
+  fn legacy_scattered(jpeg: &[u8], width: usize, height: usize) -> Vec<u16> {
+    let decoder = LjpegDecompressor::new(jpeg).expect("fixture parses");
+    let mut packed = vec![0; width * height * 4];
+    decoder
+      .decode(&mut packed, 0, width * 4, width * 4, height, false)
+      .expect("legacy decode succeeds");
+
+    let output_width = width * 2;
+    let mut scattered = vec![0; output_width * height * 2];
+    for (row, packed_line) in packed.chunks_exact(width * 4).enumerate() {
+      let output_row = row * 2;
+      let (before_lower, lower_and_after) = scattered.split_at_mut((output_row + 1) * output_width);
+      let upper = &mut before_lower[output_row * output_width..];
+      let lower = &mut lower_and_after[..output_width];
+      for (pixel, components) in packed_line.chunks_exact(4).enumerate() {
+        upper[pixel * 2] = components[0];
+        upper[pixel * 2 + 1] = components[1];
+        lower[pixel * 2] = components[2];
+        lower[pixel * 2 + 1] = components[3];
+      }
+    }
+    scattered
+  }
+
+  #[test]
+  fn sony_arw_scatter_matches_legacy_decode_for_all_predictors_and_a_crop() {
+    let encoded_width = 9;
+    let encoded_height = 7;
+    let decoded_width = 7;
+    let decoded_height = 5;
+
+    for predictor in 1..=7 {
+      let jpeg = encoded_fixture(encoded_width, encoded_height, predictor);
+      let expected = legacy_scattered(&jpeg, decoded_width, decoded_height);
+      let decoder = LjpegDecompressor::new(&jpeg).expect("fixture parses");
+      let output_width = decoded_width * 2;
+      let output_height = decoded_height * 2;
+      let mut actual = vec![0; output_width * output_height];
+
+      decode_sony_arw_scattered(&decoder, actual.chunks_exact_mut(output_width), output_width, output_height).expect("direct scatter succeeds");
+
+      assert_eq!(actual, expected, "predictor {predictor} differs");
+    }
+  }
+
+  #[test]
+  fn sony_arw_scatter_stays_inside_each_destination_row() {
+    const GUARD: usize = 3;
+    const SENTINEL: u16 = 0xdead;
+    let width = 5;
+    let height = 4;
+    let jpeg = encoded_fixture(width, height, 4);
+    let expected = legacy_scattered(&jpeg, width, height);
+    let decoder = LjpegDecompressor::new(&jpeg).expect("fixture parses");
+    let output_width = width * 2;
+    let output_height = height * 2;
+    let stride = output_width + GUARD * 2;
+    let mut guarded = vec![SENTINEL; stride * output_height];
+
+    let rows = guarded.chunks_exact_mut(stride).map(|row| &mut row[GUARD..GUARD + output_width]);
+    decode_sony_arw_scattered(&decoder, rows, output_width, output_height).expect("direct scatter succeeds");
+
+    let mut actual = Vec::with_capacity(expected.len());
+    for row in guarded.chunks_exact(stride) {
+      assert_eq!(&row[..GUARD], &[SENTINEL; GUARD]);
+      assert_eq!(&row[GUARD + output_width..], &[SENTINEL; GUARD]);
+      actual.extend_from_slice(&row[GUARD..GUARD + output_width]);
+    }
+    assert_eq!(actual, expected);
+  }
+
+  #[test]
+  fn sony_arw_scatter_rejects_subsampling_on_any_component() {
+    let width = 5;
+    let height = 4;
+    let mut jpeg = encoded_fixture(width, height, 1);
+    let sof = jpeg.windows(2).position(|marker| marker == [0xff, 0xc3]).expect("fixture has an SOF3 marker");
+    // SOF3 component records are three bytes (id, sampling, table). Keep
+    // component 0 canonical but give component 1 horizontal subsampling.
+    jpeg[sof + 14] = 0x21;
+    let decoder = LjpegDecompressor::new(&jpeg).expect("modified header still parses");
+
+    assert!(!decoder.supports_sony_arw_scatter(width * 2, height * 2));
+    let mut legacy = vec![0; width * height * 4];
+    decoder
+      .decode(&mut legacy, 0, width * 4, width * 4, height, false)
+      .expect("legacy fallback retains its component-0 sampling behavior");
+  }
+
+  #[test]
+  fn sony_arw_scatter_dummy_decode_does_not_touch_output() {
+    const SENTINEL: u16 = 0xbeef;
+    let width = 5;
+    let height = 4;
+    let jpeg = encoded_fixture(width, height, 1);
+    let decoder = LjpegDecompressor::new(&jpeg).expect("fixture parses");
+    let output_width = width * 2;
+    let output_height = height * 2;
+    let mut output = vec![SENTINEL; output_width * output_height];
+
+    decoder
+      .decode_sony_arw(output.chunks_exact_mut(output_width), output_width, output_height, true)
+      .expect("dummy decode succeeds");
+
+    assert!(output.iter().all(|&sample| sample == SENTINEL));
+  }
 }
