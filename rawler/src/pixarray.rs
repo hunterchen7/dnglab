@@ -53,7 +53,8 @@ where
   T: SubPixel,
 {
   pub fn new_with(data: Vec<T>, width: usize, height: usize) -> Self {
-    assert_eq!(data.len(), height * width);
+    let len = height.checked_mul(width).expect("pixel dimensions overflow");
+    assert_eq!(data.len(), len);
     Self {
       data,
       width,
@@ -63,7 +64,8 @@ where
   }
 
   pub fn new(width: usize, height: usize) -> Self {
-    let data = vec![T::default(); width * height];
+    let len = height.checked_mul(width).expect("pixel dimensions overflow");
+    let data = vec![T::default(); len];
     Self {
       data,
       width,
@@ -73,7 +75,8 @@ where
   }
 
   pub fn new_uninit(width: usize, height: usize) -> Self {
-    let data = Vec::with_capacity(width * height);
+    let len = height.checked_mul(width).expect("pixel dimensions overflow");
+    let data = Vec::with_capacity(len);
     Self {
       data,
       width,
@@ -103,7 +106,9 @@ where
   }
 
   pub fn update_dimension(&mut self, dim: Dim2) {
-    if self.width * self.height == dim.w * dim.h {
+    let old_len = self.width.checked_mul(self.height).expect("old pixel dimensions overflow");
+    let new_len = dim.w.checked_mul(dim.h).expect("new pixel dimensions overflow");
+    if old_len == new_len {
       self.width = dim.w;
       self.height = dim.h;
     } else {
@@ -152,28 +157,34 @@ where
 
   #[inline(always)]
   pub fn at(&self, row: usize, col: usize) -> &T {
-    debug_assert!(self.initialized);
-    #[cfg(debug_assertions)]
-    {
-      &self.data[row * self.width + col]
-    }
-    #[cfg(not(debug_assertions))]
-    unsafe {
-      self.data.get_unchecked(row * self.width + col)
-    }
+    assert!(self.initialized, "pixel storage is not initialized");
+    assert!(
+      row < self.height && col < self.width,
+      "pixel ({row}, {col}) is outside {}x{}",
+      self.width,
+      self.height
+    );
+    let index = row
+      .checked_mul(self.width)
+      .and_then(|index| index.checked_add(col))
+      .expect("pixel index overflow");
+    self.data.get(index).expect("pixel dimensions and storage length are inconsistent")
   }
 
   #[inline(always)]
   pub fn at_mut(&mut self, row: usize, col: usize) -> &mut T {
-    debug_assert!(self.initialized);
-    #[cfg(debug_assertions)]
-    {
-      &mut self.data[row * self.width + col]
-    }
-    #[cfg(not(debug_assertions))]
-    unsafe {
-      self.data.get_unchecked_mut(row * self.width + col)
-    }
+    assert!(self.initialized, "pixel storage is not initialized");
+    assert!(
+      row < self.height && col < self.width,
+      "pixel ({row}, {col}) is outside {}x{}",
+      self.width,
+      self.height
+    );
+    let index = row
+      .checked_mul(self.width)
+      .and_then(|index| index.checked_add(col))
+      .expect("pixel index overflow");
+    self.data.get_mut(index).expect("pixel dimensions and storage length are inconsistent")
   }
 
   #[inline(always)]
@@ -369,12 +380,14 @@ where
   [T; N]: Default,
 {
   pub fn new_with(data: Vec<[T; N]>, width: usize, height: usize) -> Self {
-    debug_assert_eq!(data.len(), height * width);
+    let len = height.checked_mul(width).expect("pixel dimensions overflow");
+    assert_eq!(data.len(), len);
     Self { data, width, height }
   }
 
   pub fn new(width: usize, height: usize) -> Self {
-    let data = vec![<[T; N]>::default(); width * height];
+    let len = height.checked_mul(width).expect("pixel dimensions overflow");
+    let data = vec![<[T; N]>::default(); len];
     Self { data, width, height }
   }
 
@@ -416,26 +429,32 @@ where
 
   #[inline(always)]
   pub fn at(&self, row: usize, col: usize) -> &[T; N] {
-    #[cfg(debug_assertions)]
-    {
-      &self.data[row * self.width + col]
-    }
-    #[cfg(not(debug_assertions))]
-    unsafe {
-      self.data.get_unchecked(row * self.width + col)
-    }
+    assert!(
+      row < self.height && col < self.width,
+      "pixel ({row}, {col}) is outside {}x{}",
+      self.width,
+      self.height
+    );
+    let index = row
+      .checked_mul(self.width)
+      .and_then(|index| index.checked_add(col))
+      .expect("pixel index overflow");
+    self.data.get(index).expect("pixel dimensions and storage length are inconsistent")
   }
 
   #[inline(always)]
   pub fn at_mut(&mut self, row: usize, col: usize) -> &mut [T; N] {
-    #[cfg(debug_assertions)]
-    {
-      &mut self.data[row * self.width + col]
-    }
-    #[cfg(not(debug_assertions))]
-    unsafe {
-      self.data.get_unchecked_mut(row * self.width + col)
-    }
+    assert!(
+      row < self.height && col < self.width,
+      "pixel ({row}, {col}) is outside {}x{}",
+      self.width,
+      self.height
+    );
+    let index = row
+      .checked_mul(self.width)
+      .and_then(|index| index.checked_add(col))
+      .expect("pixel index overflow");
+    self.data.get_mut(index).expect("pixel dimensions and storage length are inconsistent")
   }
 
   #[inline(always)]
@@ -514,19 +533,26 @@ where
     }
   }
 
-  /// Get a pixel from raw pointer
+  /// Gets a pixel through the shared raw pointer.
+  ///
   /// # Safety
-  /// TODO
+  ///
+  /// `row` must be less than `height`, and `col` must be less than `width`.
+  /// The source [`Color2D`] allocation must remain alive and must not move or
+  /// alias a mutable access for the lifetime of the returned reference.
   #[inline(always)]
   pub unsafe fn at(&self, row: usize, col: usize) -> &[T; N] {
     unsafe {
-      debug_assert!(row * col < self.height * self.width);
+      debug_assert!(row < self.height && col < self.width);
       &*self.ptr.add(row * self.width + col)
     }
   }
 }
 
-unsafe impl<T, const N: usize> Sync for Color2DPtr<T, N> {}
+// SAFETY: Color2DPtr only exposes shared references. Sending shared access
+// across threads is valid only when the element type itself is Sync. Callers
+// remain responsible for the aliasing contract documented on `at`.
+unsafe impl<T: Sync, const N: usize> Sync for Color2DPtr<T, N> {}
 
 #[macro_export]
 macro_rules! alloc_image_f32_plain {
@@ -576,4 +602,29 @@ macro_rules! alloc_image_ok {
       $crate::alloc_image_plain!($width, $height, $dummy)
     }
   }};
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{Color2D, PixU16};
+
+  #[test]
+  #[should_panic(expected = "outside 2x2")]
+  fn pix2d_safe_access_rejects_a_column_that_wraps_into_the_next_row() {
+    let pixels = PixU16::new_with(vec![0; 4], 2, 2);
+    let _ = pixels.at(0, 2);
+  }
+
+  #[test]
+  #[should_panic(expected = "outside 2x2")]
+  fn color2d_safe_access_rejects_a_row_at_the_height() {
+    let pixels = Color2D::<u16, 3>::new_with(vec![[0; 3]; 4], 2, 2);
+    let _ = pixels.at(2, 0);
+  }
+
+  #[test]
+  #[should_panic]
+  fn color2d_rejects_inconsistent_safe_construction() {
+    let _ = Color2D::<u16, 3>::new_with(vec![[0; 3]; 3], 2, 2);
+  }
 }
