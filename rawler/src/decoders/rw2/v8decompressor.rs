@@ -245,31 +245,41 @@ impl HuffmanDecoder {
   }
 }
 
-/// Internal decoder state
-struct State {
+/// Immutable decode tables shared by every strip in one image.
+struct DecodeTables {
   huffdec: HuffmanDecoder,
   gamma_table: Option<Vec<u16>>,
+}
+
+impl DecodeTables {
+  fn new(params: &CF2Params) -> Self {
+    Self {
+      huffdec: HuffmanDecoder::new(
+        params.huf_table.iter().map(|(bits, _symbol)| *bits as u8),
+        params.huf_table.iter().map(|(_bits, symbol)| *symbol),
+      ),
+      gamma_table: make_gammatable(params),
+    }
+  }
+}
+
+/// Per-strip predictor state.
+struct State<'a> {
+  tables: &'a DecodeTables,
   datamax: i32,
   line_base: CoeffBase,
   current_base: CoeffBase,
 }
 
-impl State {
-  fn new(params: &CF2Params) -> Self {
+impl<'a> State<'a> {
+  fn new(params: &CF2Params, tables: &'a DecodeTables) -> Self {
     let initial = [params.huf_init_val0, params.huf_init_val1, params.huf_init_val2, params.huf_init_val3];
-    let gamma_table = make_gammatable(params);
 
     let line_base = CoeffBase::new([initial[0], initial[1], initial[2], initial[3]]);
     let current_base = line_base;
 
-    let huffdec = HuffmanDecoder::new(
-      params.huf_table.iter().map(|(bits, _symbol)| *bits as u8),
-      params.huf_table.iter().map(|(_bits, symbol)| *symbol),
-    );
-
     Self {
-      huffdec,
-      gamma_table,
+      tables,
       datamax: params.gamma_clip_val as i32,
       line_base,
       current_base,
@@ -463,16 +473,17 @@ pub(crate) fn decode_panasonic_v8(rawfile: &RawSource, width: usize, height: usi
   for strip_id in 0..total_strip_count {
     bitstreams.push(rawfile.subview(params.strip_byte_offsets[strip_id] as u64, (params.strip_data_size[strip_id] as u64 + 7) / 8)?);
   }
+  let tables = DecodeTables::new(&params);
 
   outputs.into_par_iter().enumerate().for_each(|(strip_id, mut output)| {
     let buf = bitstreams[strip_id];
-    decode_strip(buf, &params, strip_id, &mut output);
+    decode_strip(buf, &params, &tables, strip_id, &mut output);
   });
   Ok(out)
 }
 
 /// Decode a single strip
-fn decode_strip(buf: &[u8], params: &CF2Params, strip_id: usize, out: &mut RectRowsMut<'_, u16>) {
+fn decode_strip(buf: &[u8], params: &CF2Params, tables: &DecodeTables, strip_id: usize, out: &mut RectRowsMut<'_, u16>) {
   let mut pump = BitPumpReverseBitsMSB::new(buf);
   let width = params.strip_widths[strip_id] as usize;
   let height = params.strip_heights[strip_id] as usize;
@@ -488,14 +499,14 @@ fn decode_strip(buf: &[u8], params: &CF2Params, strip_id: usize, out: &mut RectR
   //   //log::debug!("Pana8: huf_table {:02}: {}, {}", i, item.0, item.1);
   // }
 
-  let mut state = State::new(params);
+  let mut state = State::new(params, tables);
 
   // Data is encoded in RGRGRG..GBGBGB in a single line (like LJPEG92 4-7 predictors)
   for curr_row in 0..halfheight {
     state.current_base = state.line_base;
     for col in 0..doublewidth {
       // Calculate index
-      let ssss = state.huffdec.get_next(&mut pump);
+      let ssss = state.tables.huffdec.get_next(&mut pump);
 
       // Shiftdown seems to be the count of bits shifted to right during encoding.
       // It's 0 for all existing samples so far, highly interested in samples that has
@@ -555,7 +566,7 @@ fn decode_strip(buf: &[u8], params: &CF2Params, strip_id: usize, out: &mut RectR
     assert_eq!(linebuf.len(), 2 * width);
     for col in (0..width).step_by(2) {
       let dest_row = curr_row * 2;
-      if let Some(gamma_table) = &state.gamma_table {
+      if let Some(gamma_table) = &state.tables.gamma_table {
         debug_assert!(!gamma_table.is_empty());
         *out.at_mut(dest_row + 0, col + 0) = gamma_table[linebuf[2 * col + 0] as usize];
         *out.at_mut(dest_row + 0, col + 1) = gamma_table[linebuf[2 * col + 1] as usize];
@@ -672,6 +683,49 @@ mod tests {
       let rectangles = panasonic_v8_rectangles(&params, width, 2).unwrap();
       let mut pixels = vec![0_u16; width * 2];
       assert!(partition_rect_rows_mut(&mut pixels, width, 2, &rectangles).is_err());
+    }
+  }
+
+  fn decode_table_fingerprint(tables: &DecodeTables) -> u64 {
+    let mut fingerprint = 0xcbf2_9ce4_8422_2325_u64;
+    for value in tables.gamma_table.as_ref().unwrap() {
+      for byte in value.to_le_bytes() {
+        fingerprint = (fingerprint ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+      }
+    }
+    for entry in &tables.huffdec.cache {
+      let bytes = entry.map_or([u8::MAX, 0, 0], |(bits, symbol)| [0, bits, symbol]);
+      for byte in bytes {
+        fingerprint = (fingerprint ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+      }
+    }
+    fingerprint
+  }
+
+  #[test]
+  fn panasonic_v8_decode_tables_are_exact_and_shared_across_strips() {
+    let mut params = layout_params(&[(0, 0)], &[4], &[2], 1, 1);
+    params.gamma_point = vec![1; 6];
+    let tables = DecodeTables::new(&params);
+    let first = State::new(&params, &tables);
+    let second = State::new(&params, &tables);
+
+    assert!(std::ptr::eq(first.tables, second.tables));
+    assert_eq!(decode_table_fingerprint(&tables), 0x1a75_c96b_131b_59a5);
+    assert!(
+      tables
+        .gamma_table
+        .as_ref()
+        .unwrap()
+        .iter()
+        .copied()
+        .enumerate()
+        .all(|(index, value)| value == calc_gamma(&params, index as u32))
+    );
+    for bits in 0..=u16::MAX {
+      let expected =
+        HuffmanDecoder::slow_lookup(&tables.huffdec.huff_symbols, bits).map(|symbol| (tables.huffdec.huff_symbols[symbol as usize].bitcnt, symbol));
+      assert_eq!(tables.huffdec.cache[bits as usize], expected);
     }
   }
 }
