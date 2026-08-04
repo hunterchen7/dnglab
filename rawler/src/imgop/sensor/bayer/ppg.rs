@@ -11,7 +11,7 @@ use crate::{
   pixarray::{Color2D, Color2DPtr, PixF32, RgbF32},
 };
 
-use super::{CfaLookup, Demosaic};
+use super::Demosaic;
 
 #[derive(Default)]
 pub struct PPGDemosaic {}
@@ -48,15 +48,14 @@ impl Demosaic<f32, 3> for PPGDemosaic {
 
     // The ROI changes the pattern if not perfectly aligned on the origin pattern
     let cfa_roi = cfa.shift(roi.p.x, roi.p.y);
-    let lookup = CfaLookup::new(&cfa_roi);
 
     // Expand the bayer data to full RGB channel image, but only for ROI
     let mut rgb = super::expand_bayer_rgb(pixels.pixels(), pixels.dim(), cfa, roi);
 
     // Now interpolate the missing channels
-    interpolate_borders(&mut rgb, lookup);
-    interpolate_green(&mut rgb, lookup);
-    interpolate_rb(&mut rgb, lookup);
+    interpolate_borders(&mut rgb, &cfa_roi);
+    interpolate_green(&mut rgb, &cfa_roi);
+    interpolate_rb(&mut rgb, &cfa_roi);
 
     log::debug!("PPG total debayer time: {:.5}s", now.elapsed().as_secs_f32());
     rgb
@@ -125,16 +124,15 @@ impl PPGDemosaic {
     // Composed shift: local (r, c) classifies exactly like frame-global
     // (lo.y + r, lo.x + c) under the full-frame pass's shifted CFA.
     let cfa_local = cfa.shift(sensor_rect.p.x, sensor_rect.p.y);
-    let lookup = CfaLookup::new(&cfa_local);
 
     // Region dilated by one, clamped to the frame: green (and band) values
     // needed by the fused R/B pass at radius 1.
     let target_lo = Point::new(region.p.x.saturating_sub(1), region.p.y.saturating_sub(1));
     let target_hi = Point::new((region.p.x + region.d.w + 1).min(roi.d.w), (region.p.y + region.d.h + 1).min(roi.d.h));
 
-    interpolate_borders_region(&mut rgb, lookup, roi.d, lo, target_lo, target_hi);
-    interpolate_green_region(&mut rgb, lookup, roi.d, lo, target_lo, target_hi);
-    interpolate_rb_region(&mut rgb, lookup, roi.d, lo, region);
+    interpolate_borders_region(&mut rgb, &cfa_local, roi.d, lo, target_lo, target_hi);
+    interpolate_green_region(&mut rgb, &cfa_local, roi.d, lo, target_lo, target_hi);
+    interpolate_rb_region(&mut rgb, &cfa_local, roi.d, lo, region);
 
     RegionDemosaic {
       rgb,
@@ -152,7 +150,7 @@ impl PPGDemosaic {
 /// callers must guarantee that the frame-clamped neighborhood lies inside the
 /// buffer (the halo extraction does).
 #[inline(always)]
-fn border_pixel_kernel(input: &mut RgbF32, shifted: CfaLookup<'_>, frame: Dim2, offset: Point, row: usize, col: usize) {
+fn border_pixel_kernel(input: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, row: usize, col: usize) {
   let frame_row = offset.y + row;
   let frame_col = offset.x + col;
   // Store the pixel sum and count for each RGB channel (R=0, G=1, B=2)
@@ -228,7 +226,7 @@ fn green_pixel_kernel(dataptr: &Color2DPtr<f32, 3>, row: usize, col: usize, ch: 
 /// Per-pixel body of the fused R/B pass at a green pixel: hue transit along
 /// each axis from original neighbor samples and the completed green plane.
 #[inline(always)]
-fn rb_at_green_kernel(dataptr: &Color2DPtr<f32, 3>, shifted: CfaLookup<'_>, row: usize, col: usize, pixel: &mut [f32; 3]) {
+fn rb_at_green_kernel(dataptr: &Color2DPtr<f32, 3>, shifted: &CFA, row: usize, col: usize, pixel: &mut [f32; 3]) {
   let h_ch = shifted.color_at(row, col + 1); // horizontal corresponding channel
   let v_ch = shifted.color_at(row + 1, col); // vertical corresponding channel
 
@@ -253,7 +251,7 @@ fn rb_at_green_kernel(dataptr: &Color2DPtr<f32, 3>, shifted: CfaLookup<'_>, row:
 /// gradient selection. The `(g_nw_1 + g_center).abs()` term reproduces
 /// upstream rawler verbatim (plus, not minus) — changing it changes output.
 #[inline(always)]
-fn rb_at_nongreen_kernel(dataptr: &Color2DPtr<f32, 3>, shifted: CfaLookup<'_>, row: usize, col: usize, pixel: &mut [f32; 3]) {
+fn rb_at_nongreen_kernel(dataptr: &Color2DPtr<f32, 3>, shifted: &CFA, row: usize, col: usize, pixel: &mut [f32; 3]) {
   let x_ch = shifted.color_at(row, col); // current
   let y_ch = if x_ch == CFA_COLOR_R { CFA_COLOR_B } else { CFA_COLOR_R };
 
@@ -292,7 +290,7 @@ fn rb_at_nongreen_kernel(dataptr: &Color2DPtr<f32, 3>, shifted: CfaLookup<'_>, r
 /// all channel values. Then apply interpolation to calculate the missing
 /// two channel colors for the origin pixel position.
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
-fn interpolate_borders(input: &mut RgbF32, shifted: CfaLookup<'_>) {
+fn interpolate_borders(input: &mut RgbF32, shifted: &CFA) {
   let w = input.width;
   let h = input.height;
   let frame = Dim2::new(w, h);
@@ -316,7 +314,7 @@ fn interpolate_borders(input: &mut RgbF32, shifted: CfaLookup<'_>) {
 /// coordinates), with each neighborhood clamped to FRAME edges exactly like
 /// the full-frame pass.
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
-fn interpolate_borders_region(input: &mut RgbF32, shifted: CfaLookup<'_>, frame: Dim2, offset: Point, target_lo: Point, target_hi: Point) {
+fn interpolate_borders_region(input: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, target_lo: Point, target_hi: Point) {
   for frame_row in target_lo.y..target_hi.y {
     let row_in_band = frame_row < 3 || frame_row + 3 >= frame.h;
     for frame_col in target_lo.x..target_hi.x {
@@ -330,7 +328,7 @@ fn interpolate_borders_region(input: &mut RgbF32, shifted: CfaLookup<'_>, frame:
 /// PPG Demosaic: Interpolate missing G channels
 /// After this procedure, all green values are known.
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
-fn interpolate_green(img: &mut RgbF32, shifted: CfaLookup<'_>) {
+fn interpolate_green(img: &mut RgbF32, shifted: &CFA) {
   let w = img.width;
   let h = img.height;
 
@@ -354,7 +352,7 @@ fn interpolate_green(img: &mut RgbF32, shifted: CfaLookup<'_>) {
 /// `[target_lo, target_hi)` ∩ frame interior; the halo guarantees every
 /// radius-2 original read stays inside the buffer.
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
-fn interpolate_green_region(img: &mut RgbF32, shifted: CfaLookup<'_>, frame: Dim2, offset: Point, target_lo: Point, target_hi: Point) {
+fn interpolate_green_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, target_lo: Point, target_hi: Point) {
   let w = img.width;
 
   // Frame-global interior classification: rows/cols in [3, frame - 3).
@@ -395,7 +393,7 @@ fn interpolate_green_region(img: &mut RgbF32, shifted: CfaLookup<'_>, frame: Dim
 /// Per-pixel arithmetic and operand order are unchanged, so output is
 /// bit-identical while one full-frame traversal disappears.
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
-fn interpolate_rb(img: &mut RgbF32, shifted: CfaLookup<'_>) {
+fn interpolate_rb(img: &mut RgbF32, shifted: &CFA) {
   let w = img.width;
   let h = img.height;
 
@@ -420,7 +418,7 @@ fn interpolate_rb(img: &mut RgbF32, shifted: CfaLookup<'_>) {
 /// frame interior; radius-1 green reads land on values completed by the
 /// region border/green passes over region ⊕ 1.
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
-fn interpolate_rb_region(img: &mut RgbF32, shifted: CfaLookup<'_>, frame: Dim2, offset: Point, region: Rect) {
+fn interpolate_rb_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, region: Rect) {
   let w = img.width;
 
   // Frame-global interior classification: rows/cols in [3, frame - 3).
