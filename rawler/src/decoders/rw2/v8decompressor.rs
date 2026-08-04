@@ -728,4 +728,71 @@ mod tests {
       assert_eq!(tables.huffdec.cache[bits as usize], expected);
     }
   }
+
+  /// Reproduces the per-strip table rebuild that preceded `DecodeTables` and
+  /// compares it with one shared build per image. Run with:
+  ///
+  /// `cargo test --manifest-path thirdparty/dnglab/rawler/Cargo.toml --release benchmark_panasonic_v8_table_sharing -- --ignored --nocapture`
+  #[test]
+  #[ignore = "manual release microbenchmark"]
+  fn benchmark_panasonic_v8_table_sharing() {
+    use std::{hint::black_box, time::Instant};
+
+    fn measure(params: &CF2Params, strip_count: usize, share_tables: bool) -> std::time::Duration {
+      let start = Instant::now();
+      if share_tables {
+        let tables = black_box(DecodeTables::new(black_box(params)));
+        for _ in 0..strip_count {
+          black_box(State::new(black_box(params), black_box(&tables)));
+        }
+        black_box(tables);
+      } else {
+        for _ in 0..strip_count {
+          let tables = black_box(DecodeTables::new(black_box(params)));
+          black_box(State::new(black_box(params), black_box(&tables)));
+          black_box(tables);
+        }
+      }
+      start.elapsed()
+    }
+
+    let linear = layout_params(&[(0, 0)], &[4], &[2], 1, 1);
+    let mut nonlinear = linear.clone();
+    nonlinear.gamma_point = vec![1; 6];
+    let params = [&linear, &nonlinear];
+    let cases = [
+      (0, 1, false),
+      (0, 1, true),
+      (0, 16, false),
+      (0, 16, true),
+      (1, 1, false),
+      (1, 1, true),
+      (1, 16, false),
+      (1, 16, true),
+    ];
+    let mut samples: Vec<Vec<std::time::Duration>> = cases.iter().map(|_| Vec::with_capacity(31)).collect();
+
+    // Rotate all cases through every run position to counter setup order and
+    // short-term thermal bias without adding a benchmark-only dependency.
+    for sample in 0..31 {
+      for offset in 0..cases.len() {
+        let case_index = (sample + offset) % cases.len();
+        let (params_index, strip_count, share_tables) = cases[case_index];
+        samples[case_index].push(measure(params[params_index], strip_count, share_tables));
+      }
+    }
+    for timings in &mut samples {
+      timings.sort_unstable();
+    }
+
+    for (params_index, label) in ["linear", "nonlinear"].into_iter().enumerate() {
+      let offset = params_index * 4;
+      let medians: Vec<_> = samples[offset..offset + 4].iter().map(|timings| timings[timings.len() / 2]).collect();
+      let reduction = 100.0 * (1.0 - medians[3].as_secs_f64() / medians[2].as_secs_f64());
+      eprintln!(
+        "Panasonic V8 {label}: rebuild 1={:?}, shared 1={:?}, rebuild 16={:?}, shared 16={:?}, 16-strip reduction={reduction:.1}%",
+        medians[0], medians[1], medians[2], medians[3]
+      );
+    }
+  }
 }
