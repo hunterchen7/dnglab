@@ -285,7 +285,7 @@ impl<'a> BitPump for BitPumpJPEG<'a> {
               let nextbyte = self.buffer[self.pos];
               if nextbyte != 0xff {
                 nextbyte
-              } else if self.buffer[self.pos + 1] == 0x00 {
+              } else if self.pos + 1 < self.buffer.len() && self.buffer[self.pos + 1] == 0x00 {
                 self.pos += 1; // Skip the extra byte used to mark 255
                 nextbyte
               } else {
@@ -421,12 +421,15 @@ impl<'a> ByteStream<'a> {
   #[inline(always)]
   pub fn skip_to_marker(&mut self) -> Result<usize, String> {
     let mut skip_count = 0;
-    while !(self.buffer[self.pos] == 0xFF && self.buffer[self.pos + 1] != 0 && self.buffer[self.pos + 1] != 0xFF) {
+    while self.pos < self.buffer.len().saturating_sub(1)
+      && !(self.buffer[self.pos] == 0xFF && self.buffer[self.pos + 1] != 0 && self.buffer[self.pos + 1] != 0xFF)
+    {
       self.pos += 1;
       skip_count += 1;
-      if self.pos >= self.buffer.len() {
-        return Err("No marker found inside rest of buffer".to_string());
-      }
+    }
+    if self.pos >= self.buffer.len().saturating_sub(1) {
+      self.pos = self.buffer.len();
+      return Err("No marker found inside rest of buffer".to_string());
     }
     self.pos += 1; // Make the next byte the marker
     Ok(skip_count + 1)
@@ -480,5 +483,32 @@ impl<'a> BitPump for BitPumpReverseBitsMSB<'a> {
   fn consume_bits(&mut self, num: u32) {
     self.nbits -= num;
     self.bits &= (1 << self.nbits) - 1;
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn jpeg_pump_zero_pads_a_terminal_ff_without_reading_past_it() {
+    for bytes in [&[0xff_u8][..], &[0x12, 0xff][..]] {
+      let mut pump = BitPumpJPEG::new(bytes);
+      let value = pump.get_bits((bytes.len() * 8) as u32);
+      assert_eq!(value, if bytes.len() == 1 { 0 } else { 0x1200 });
+    }
+  }
+
+  #[test]
+  fn marker_scan_rejects_empty_and_terminal_ff_inputs() {
+    for bytes in [&[][..], &[0xff_u8][..], &[0x12, 0xff][..]] {
+      let mut stream = ByteStream::new(bytes, Endian::Big);
+      assert!(stream.skip_to_marker().is_err());
+      assert_eq!(stream.get_pos(), bytes.len());
+    }
+
+    let mut stream = ByteStream::new(&[0xff, 0x00, 0xff, 0xd9], Endian::Big);
+    assert_eq!(stream.skip_to_marker().unwrap(), 3);
+    assert_eq!(stream.get_u8(), 0xd9);
   }
 }
