@@ -99,15 +99,47 @@ impl Bilinear4Channel {
       if row == 0 || row == dim.h - 1 {
         return; // Skip border rows
       }
+      let previous = pixels.row(row - 1);
+      let current = pixels.row(row);
+      let next = pixels.row(row + 1);
       for col in 1..dim.w - 1 {
-        pix[col][ch(row, col)] = *pixels.at(row, col);
-        pix[col][ch(row + 1, col)] = (*pixels.at(row - 1, col) + *pixels.at(row + 1, col)) / 2.0;
-        pix[col][ch(row, col + 1)] = (*pixels.at(row, col - 1) + *pixels.at(row, col + 1)) / 2.0;
-        pix[col][ch(row + 1, col + 1)] =
-          (*pixels.at(row - 1, col - 1) + *pixels.at(row - 1, col + 1) + *pixels.at(row + 1, col - 1) + *pixels.at(row + 1, col + 1)) / 4.0;
+        pix[col][ch(row, col)] = current[col];
+        pix[col][ch(row + 1, col)] = (previous[col] + next[col]) / 2.0;
+        pix[col][ch(row, col + 1)] = (current[col - 1] + current[col + 1]) / 2.0;
+        pix[col][ch(row + 1, col + 1)] = (previous[col - 1] + previous[col + 1] + next[col - 1] + next[col + 1]) / 4.0;
       }
     });
 
     out
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::imgop::{Dim2, Point};
+
+  #[test]
+  fn bilinear_four_channel_output_is_bit_exact() {
+    let width = 17;
+    let height = 13;
+    let data = (0..width * height)
+      .map(|index| ((index * 37 + index / width * 11) % 4_093) as f32 / 4_092.0)
+      .collect();
+    let pixels = PixF32::new_with(data, width, height);
+    let cfa = CFA::new("RGBE");
+    let colors = PlaneColor::new("RGBE");
+    let roi = Rect::new(Point::zero(), Dim2::new(width, height));
+
+    let output = Bilinear4Channel::new().demosaic(&pixels, &cfa, &colors, roi);
+    let fingerprint = output.pixels().iter().flatten().fold(0xcbf2_9ce4_8422_2325_u64, |hash, value| {
+      value
+        .to_bits()
+        .to_le_bytes()
+        .into_iter()
+        .fold(hash, |hash, byte| hash.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(byte))
+    });
+
+    assert_eq!(fingerprint, 0x1886_ad62_79de_85ae);
   }
 }
