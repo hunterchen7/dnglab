@@ -317,10 +317,21 @@ fn interpolate_borders(input: &mut RgbF32, shifted: &CFA) {
 fn interpolate_borders_region(input: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, target_lo: Point, target_hi: Point) {
   for frame_row in target_lo.y..target_hi.y {
     let row_in_band = frame_row < 3 || frame_row + 3 >= frame.h;
-    for frame_col in target_lo.x..target_hi.x {
-      if row_in_band || frame_col < 3 || frame_col + 3 >= frame.w {
+    if row_in_band {
+      for frame_col in target_lo.x..target_hi.x {
         border_pixel_kernel(input, shifted, frame, offset, frame_row - offset.y, frame_col - offset.x);
       }
+      continue;
+    }
+
+    // Interior rows can intersect only the three-column left/right frame
+    // bands. Do not scan the potentially multi-megapixel middle merely to
+    // reject every pixel there.
+    for frame_col in target_lo.x..target_hi.x.min(3) {
+      border_pixel_kernel(input, shifted, frame, offset, frame_row - offset.y, frame_col - offset.x);
+    }
+    for frame_col in target_lo.x.max(frame.w - 3)..target_hi.x {
+      border_pixel_kernel(input, shifted, frame, offset, frame_row - offset.y, frame_col - offset.x);
     }
   }
 }
@@ -585,6 +596,28 @@ mod tests {
         for &(x, y, w, h) in regions {
           let region = Rect::new(Point::new(x, y), Dim2::new(w, h));
           let context = format!("{pattern} roi+({off_x},{off_y}) region {region:?}");
+          assert_region_bit_identical(&mosaic, &cfa, &colors, roi, region, &context);
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn region_borders_match_on_minimum_and_overlapping_frame_bands() {
+    let colors = PlaneColor::new("RGB");
+    for (width, height) in [(6, 6), (7, 6), (6, 7), (7, 7)] {
+      let mosaic = synthetic_mosaic(width, height);
+      let roi = mosaic.rect();
+      let regions = [
+        roi,
+        Rect::new(Point::new(0, 0), Dim2::new(1, 1)),
+        Rect::new(Point::new(width - 1, height - 1), Dim2::new(1, 1)),
+        Rect::new(Point::new(1, 1), Dim2::new(width - 2, height - 2)),
+      ];
+      for pattern in ["RGGB", "BGGR", "GBRG", "GRBG"] {
+        let cfa = CFA::new(pattern);
+        for region in regions {
+          let context = format!("{pattern} {width}x{height} region {region:?}");
           assert_region_bit_identical(&mosaic, &cfa, &colors, roi, region, &context);
         }
       }
