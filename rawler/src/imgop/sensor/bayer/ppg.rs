@@ -149,19 +149,16 @@ impl PPGDemosaic {
       panic!("CFA pattern '{}' does not support regional PPG demosaic", cfa);
     }
     assert!(roi.d.w >= 6 && roi.d.h >= 6, "region demosaic requires a roi of at least 6x6, got {:?}", roi.d);
-    assert!(!region.is_empty(), "region demosaic requires a non-empty region");
-    assert!(
-      region.p.x + region.d.w <= roi.d.w && region.p.y + region.d.h <= roi.d.h,
-      "region {:?} escapes roi {:?}",
-      region,
-      roi
-    );
+    assert!(region.d.w != 0 && region.d.h != 0, "region demosaic requires a non-empty region");
+    let region_end_x = region.p.x.checked_add(region.d.w).expect("region demosaic horizontal extent overflows");
+    let region_end_y = region.p.y.checked_add(region.d.h).expect("region demosaic vertical extent overflows");
+    assert!(region_end_x <= roi.d.w && region_end_y <= roi.d.h, "region escapes roi");
 
     // Halo-padded working rectangle, clamped to the frame (roi-local coords).
     let lo = Point::new(region.p.x.saturating_sub(PPG_HALO), region.p.y.saturating_sub(PPG_HALO));
     let hi = Point::new(
-      (region.p.x + region.d.w + PPG_HALO).min(roi.d.w),
-      (region.p.y + region.d.h + PPG_HALO).min(roi.d.h),
+      region_end_x.saturating_add(PPG_HALO).min(roi.d.w),
+      region_end_y.saturating_add(PPG_HALO).min(roi.d.h),
     );
     let sensor_rect = Rect::new(Point::new(roi.p.x + lo.x, roi.p.y + lo.y), Dim2::new(hi.x - lo.x, hi.y - lo.y));
     let mut rgb = super::expand_bayer_rgb(pixels.pixels(), pixels.dim(), cfa, sensor_rect);
@@ -172,7 +169,7 @@ impl PPGDemosaic {
     // Region dilated by one, clamped to the frame: green (and band) values
     // needed by the fused R/B pass at radius 1.
     let target_lo = Point::new(region.p.x.saturating_sub(1), region.p.y.saturating_sub(1));
-    let target_hi = Point::new((region.p.x + region.d.w + 1).min(roi.d.w), (region.p.y + region.d.h + 1).min(roi.d.h));
+    let target_hi = Point::new(region_end_x.saturating_add(1).min(roi.d.w), region_end_y.saturating_add(1).min(roi.d.h));
 
     interpolate_borders_region(&mut rgb, &cfa_local, roi.d, lo, target_lo, target_hi);
     interpolate_green_region(&mut rgb, &cfa_local, roi.d, lo, target_lo, target_hi);
@@ -693,6 +690,25 @@ mod tests {
       mosaic.rect(),
       Rect::new(Point::new(4, 4), Dim2::new(8, 8)),
     );
+  }
+
+  #[test]
+  fn region_demosaic_rejects_degenerate_and_overflowing_rectangles() {
+    let mosaic = synthetic_mosaic(18, 18);
+    let cfa = CFA::new("RGGB");
+    let colors = PlaneColor::new("RGB");
+    let roi = mosaic.rect();
+    for region in [
+      Rect::new(Point::new(2, 2), Dim2::new(0, 4)),
+      Rect::new(Point::new(2, 2), Dim2::new(4, 0)),
+      Rect::new(Point::new(usize::MAX, 2), Dim2::new(2, 2)),
+      Rect::new(Point::new(2, usize::MAX), Dim2::new(2, 2)),
+    ] {
+      assert!(
+        std::panic::catch_unwind(|| PPGDemosaic::new().demosaic_region(&mosaic, &cfa, &colors, roi, region)).is_err(),
+        "invalid regional rectangle was accepted"
+      );
+    }
   }
 
   fn assert_region_bit_identical(mosaic: &PixF32, cfa: &CFA, colors: &PlaneColor, roi: Rect, region: Rect, context: &str) {
