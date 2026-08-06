@@ -26,7 +26,7 @@
 // SOFTWARE.
 
 use byteorder::{BigEndian, WriteBytesExt};
-#[cfg(not(feature = "force-baseline"))]
+#[cfg(not(rawler_force_baseline))]
 use multiversion::multiversion;
 use std::{
   cmp::min,
@@ -838,7 +838,7 @@ impl<'a> LjpegCompressor<'a> {
 /// as this the case for most image data.
 /// `linesize` is the count of values including padding data at the end
 #[cfg_attr(
-  not(feature = "force-baseline"),
+  not(rawler_force_baseline),
   multiversion(targets("x86_64+avx+avx2+bmi2", "x86_64+avx+avx2", "x86+sse", "aarch64+neon"))
 )]
 fn ljpeg92_diff<const NCOMP: usize, const PX: u8>(

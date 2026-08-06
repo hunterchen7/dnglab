@@ -6,7 +6,7 @@
 /// Copyright (C) 2017 Uwe Müssel
 /// Copyright (C) 2017 Roman Lebedev
 /// Copyright (C) 2022 Daniel Vogelbacher
-#[cfg(not(feature = "force-baseline"))]
+#[cfg(not(rawler_force_baseline))]
 use multiversion::multiversion;
 use rayon::prelude::*;
 use std::{fmt::Display, mem::size_of};
@@ -934,7 +934,7 @@ fn bit_diff(v1: i32, v2: i32) -> u32 {
 /// BMI2 accelerates the bit-pump's variable shifts. LZCNT accelerates the
 /// leading-zero count; it is a distinct x86 feature and is not implied by BMI1.
 #[cfg_attr(
-  not(feature = "force-baseline"),
+  not(rawler_force_baseline),
   multiversion(targets("x86_64+bmi2+lzcnt", "x86_64+bmi2", "x86_64+lzcnt", "x86+sse", "aarch64+neon"))
 )]
 fn read_code(pump: &mut BitPumpMSB, params: &Params, gradient: &mut Gradient, q_table: &QTable) -> i32 {

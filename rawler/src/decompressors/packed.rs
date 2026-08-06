@@ -1,4 +1,4 @@
-#[cfg(not(feature = "force-baseline"))]
+#[cfg(not(rawler_force_baseline))]
 use multiversion::multiversion;
 
 use crate::bits::{BEf16, BEf24, BEf32, BEu16, LEf16, LEf24, LEf32, LEu16};
@@ -47,7 +47,7 @@ impl<'a> Decompressor<'a, u16> for PackedDecompressor {
   }
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn unpack_16be<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize) {
   for (row, line) in lines.enumerate() {
     let inb = &src[((skip_rows + row) * width * 2)..];
@@ -57,7 +57,7 @@ fn unpack_16be<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: 
   }
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn unpack_16le<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize) {
   for (row, line) in lines.enumerate() {
     let inb = &src[((skip_rows + row) * width * 2)..];
@@ -67,7 +67,7 @@ fn unpack_16le<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: 
   }
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn unpack_12be<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize) {
   for (row, line) in lines.enumerate() {
     let inb = &src[((skip_rows + row) * width * 12 / 8)..];
@@ -82,7 +82,7 @@ fn unpack_12be<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: 
   }
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn unpack_10be<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize) {
   for (row, line) in lines.enumerate() {
     let inb = &src[((skip_rows + row) * width * 10 / 8)..];
@@ -102,7 +102,7 @@ fn unpack_10be<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: 
   }
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn unpack_8bit<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize) {
   for (row, line) in lines.enumerate() {
     let inb = &src[((skip_rows + row) * width)..];
@@ -112,7 +112,7 @@ fn unpack_8bit<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: 
   }
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn unpack_generic_msb<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize, bits: u32) {
   assert!(bits <= 16);
   let skip_bits = skip_rows * width * bits as usize;
@@ -155,7 +155,7 @@ impl<'a> Decompressor<'a, f32> for PackedDecompressor {
   }
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn unpack_f32be<'a>(lines: impl LineIteratorMut<'a, f32>, src: &[u8], skip_rows: usize, width: usize) {
   for (row, line) in lines.enumerate() {
     let inb = &src[((skip_rows + row) * width * size_of::<f32>())..];
@@ -165,7 +165,7 @@ fn unpack_f32be<'a>(lines: impl LineIteratorMut<'a, f32>, src: &[u8], skip_rows:
   }
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn unpack_f32le<'a>(lines: impl LineIteratorMut<'a, f32>, src: &[u8], skip_rows: usize, width: usize) {
   for (row, line) in lines.enumerate() {
     let inb = &src[((skip_rows + row) * width * size_of::<f32>())..];
@@ -175,7 +175,7 @@ fn unpack_f32le<'a>(lines: impl LineIteratorMut<'a, f32>, src: &[u8], skip_rows:
   }
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn unpack_f24le<'a>(lines: impl LineIteratorMut<'a, f32>, src: &[u8], skip_rows: usize, width: usize) {
   const SIZEOF_FP24: usize = 3;
   for (row, line) in lines.enumerate() {
@@ -186,7 +186,7 @@ fn unpack_f24le<'a>(lines: impl LineIteratorMut<'a, f32>, src: &[u8], skip_rows:
   }
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn unpack_f24be<'a>(lines: impl LineIteratorMut<'a, f32>, src: &[u8], skip_rows: usize, width: usize) {
   const SIZEOF_FP24: usize = 3;
   for (row, line) in lines.enumerate() {
@@ -197,7 +197,7 @@ fn unpack_f24be<'a>(lines: impl LineIteratorMut<'a, f32>, src: &[u8], skip_rows:
   }
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn unpack_f16le<'a>(lines: impl LineIteratorMut<'a, f32>, src: &[u8], skip_rows: usize, width: usize) {
   const SIZEOF_FP16: usize = 2;
   for (row, line) in lines.enumerate() {
@@ -208,7 +208,7 @@ fn unpack_f16le<'a>(lines: impl LineIteratorMut<'a, f32>, src: &[u8], skip_rows:
   }
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn unpack_f16be<'a>(lines: impl LineIteratorMut<'a, f32>, src: &[u8], skip_rows: usize, width: usize) {
   const SIZEOF_FP16: usize = 2;
   for (row, line) in lines.enumerate() {

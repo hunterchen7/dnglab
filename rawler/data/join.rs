@@ -11,8 +11,23 @@ extern crate rustc_version;
 use rustc_version::{Version, version};
 
 fn main() {
+  configure_force_baseline();
   join_cameras();
   join_lenses();
+}
+
+fn configure_force_baseline() {
+  println!("cargo:rustc-check-cfg=cfg(rawler_force_baseline)");
+  println!("cargo:rerun-if-env-changed=RAWLER_FORCE_BASELINE");
+
+  match env::var("RAWLER_FORCE_BASELINE") {
+    Ok(value) if value == "1" => println!("cargo:rustc-cfg=rawler_force_baseline"),
+    Ok(value) => panic!("RAWLER_FORCE_BASELINE must be unset or exactly \"1\", got {value:?}"),
+    Err(env::VarError::NotPresent) => {}
+    Err(env::VarError::NotUnicode(value)) => {
+      panic!("RAWLER_FORCE_BASELINE must be unset or exactly \"1\", got non-Unicode value {value:?}")
+    }
+  }
 }
 
 fn join_cameras() {

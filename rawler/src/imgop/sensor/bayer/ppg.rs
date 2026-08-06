@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1
 // Copyright 2022 Daniel Vogelbacher <daniel@chaospixel.com>
 
-#[cfg(not(feature = "force-baseline"))]
+#[cfg(not(rawler_force_baseline))]
 use multiversion::multiversion;
 use rayon::prelude::*;
 use std::{ops::Add, time::Instant};
@@ -330,7 +330,7 @@ fn rb_at_nongreen_kernel(dataptr: &Color2DPtr<f32, 3>, shifted: &CFA, row: usize
 /// Basically, for each pixel position, we iterate around it and collect
 /// all channel values. Then apply interpolation to calculate the missing
 /// two channel colors for the origin pixel position.
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn interpolate_borders(input: &mut RgbF32, shifted: &CFA) {
   let w = input.width;
   let h = input.height;
@@ -359,7 +359,7 @@ fn interpolate_borders(input: &mut RgbF32, shifted: &CFA) {
 /// frame-global border band restricted to `[target_lo, target_hi)` (frame
 /// coordinates), with each neighborhood clamped to FRAME edges exactly like
 /// the full-frame pass.
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn interpolate_borders_region(input: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, target_lo: Point, target_hi: Point) {
   for frame_row in target_lo.y..target_hi.y {
     let row_in_band = frame_row < 3 || frame_row + 3 >= frame.h;
@@ -384,7 +384,7 @@ fn interpolate_borders_region(input: &mut RgbF32, shifted: &CFA, frame: Dim2, of
 
 /// PPG Demosaic: Interpolate missing G channels
 /// After this procedure, all green values are known.
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn interpolate_green(img: &mut RgbF32, shifted: &CFA) {
   let w = img.width;
   let h = img.height;
@@ -419,7 +419,7 @@ fn interpolate_green(img: &mut RgbF32, shifted: &CFA) {
 /// buffer whose origin sits at `offset`. Processes non-green pixels of
 /// `[target_lo, target_hi)` ∩ frame interior; the halo guarantees every
 /// radius-2 original read stays inside the buffer.
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn interpolate_green_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, target_lo: Point, target_hi: Point) {
   // Frame-global interior classification: rows/cols in [3, frame - 3).
   let row_first = target_lo.y.max(3);
@@ -461,7 +461,7 @@ fn interpolate_green_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset
 /// opposite color of non-green pixels, which the at-green stage never reads.
 /// Per-pixel arithmetic and operand order are unchanged, so output is
 /// bit-identical while one full-frame traversal disappears.
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn interpolate_rb(img: &mut RgbF32, shifted: &CFA) {
   let w = img.width;
   let h = img.height;
@@ -496,7 +496,7 @@ fn interpolate_rb(img: &mut RgbF32, shifted: &CFA) {
 /// whose origin sits at `offset`. Processes `region` (frame coordinates) ∩
 /// frame interior; radius-1 green reads land on values completed by the
 /// region border/green passes over region ⊕ 1.
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn interpolate_rb_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, region: Rect) {
   // Frame-global interior classification: rows/cols in [3, frame - 3).
   let row_first = region.p.y.max(3);

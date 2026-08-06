@@ -1,4 +1,4 @@
-#[cfg(not(feature = "force-baseline"))]
+#[cfg(not(rawler_force_baseline))]
 use multiversion::multiversion;
 use rayon::prelude::*;
 
@@ -221,7 +221,7 @@ where
   }
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn crop<T>(pixbuf: &Pix2D<T>, area: Rect) -> Pix2D<T>
 where
   T: SubPixel,
@@ -240,7 +240,7 @@ where
   output
 }
 
-#[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+#[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 pub(crate) fn deinterleave2x2<T>(pixbuf: &Pix2D<T>) -> crate::Result<Pix2D<T>>
 where
   T: SubPixel,

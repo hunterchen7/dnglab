@@ -1,4 +1,4 @@
-#[cfg(not(feature = "force-baseline"))]
+#[cfg(not(rawler_force_baseline))]
 use multiversion::multiversion;
 
 use crate::{
@@ -27,7 +27,7 @@ impl Demosaic<f32, 4> for Bilinear4Channel {
 }
 
 impl Bilinear4Channel {
-  #[cfg_attr(not(feature = "force-baseline"), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
+  #[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
   fn demosaic_4ch(pixels: &PixF32, cfa: &CFA, colors: &PlaneColor, roi: Rect) -> Color2D<f32, 4> {
     if colors.plane_count() != 4 {
       panic!("Demosaic for 4 channels needs 4 color planes, but {} given", colors.plane_count());
