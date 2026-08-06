@@ -201,7 +201,7 @@ impl<'a> CrwDecoder<'a> {
       let mut i: usize = 0;
       while i < 64 {
         let tbl = &htables[(i > 0) as usize];
-        let leaf = tbl.huff_get_bits(&mut pump);
+        let leaf = tbl.huff_get_bits(&mut pump).map_err(RawlerError::DecoderFailed)?;
         if leaf == 0 && i != 0 {
           break;
         }

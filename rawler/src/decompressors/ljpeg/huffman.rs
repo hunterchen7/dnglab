@@ -180,8 +180,9 @@ impl HuffTable {
       let mut i = 0;
       loop {
         pump.set(i, DECODE_CACHE_BITS);
-        let (bits, decode) = self.huff_decode_slow(&mut pump);
-        if pump.validbits() >= 0 {
+        if let Ok((bits, decode)) = self.huff_decode_slow(&mut pump)
+          && pump.validbits() >= 0
+        {
           self.decodecache[i as usize] = Some((bits, decode as i16));
         }
         i += 1;
@@ -211,31 +212,30 @@ impl HuffTable {
       }
       Ok(decode as i32)
     } else {
-      let decode = self.huff_decode_slow(pump);
-      Ok(decode.1)
+      self.huff_decode_slow(pump).map(|decode| decode.1)
     }
   }
 
   #[inline(always)]
-  pub fn huff_decode_slow<P: BitPump + ?Sized>(&self, pump: &mut P) -> (u8, i32) {
-    let len = self.huff_len(pump);
-    (len.0 + len.1, self.huff_diff(pump, len))
+  pub fn huff_decode_slow<P: BitPump + ?Sized>(&self, pump: &mut P) -> Result<(u8, i32), String> {
+    let len = self.huff_len(pump)?;
+    Ok((len.0 + len.1, self.huff_diff(pump, len)))
   }
 
   #[inline(always)]
-  pub fn huff_len<P: BitPump + ?Sized>(&self, pump: &mut P) -> (u8, u8, u8) {
+  pub fn huff_len<P: BitPump + ?Sized>(&self, pump: &mut P) -> Result<(u8, u8, u8), String> {
     let code = pump.peek_bits(self.nbits) as usize;
     let (bits, len, shift) = self.hufftable[code];
+    if bits == 0 {
+      return Err("huffman: unassigned code".to_string());
+    }
     pump.consume_bits(bits as u32);
-    (bits, len, shift)
+    Ok((bits, len, shift))
   }
 
   #[inline(always)]
-  pub fn huff_get_bits<P: BitPump + ?Sized>(&self, pump: &mut P) -> u32 {
-    let code = pump.peek_bits(self.nbits) as usize;
-    let (bits, len, _) = self.hufftable[code];
-    pump.consume_bits(bits as u32);
-    len as u32
+  pub fn huff_get_bits<P: BitPump + ?Sized>(&self, pump: &mut P) -> Result<u32, String> {
+    self.huff_len(pump).map(|(_, len, _)| u32::from(len))
   }
 
   #[inline(always)]
@@ -284,5 +284,17 @@ mod tests {
     let mut bits = [0_u32; 17];
     bits[1] = 3;
     assert!(HuffTable::new(bits, [0_u32; 256], false).is_err());
+  }
+
+  #[test]
+  fn unassigned_codes_return_an_error_without_consuming_bits() {
+    let mut bits = [0_u32; 17];
+    bits[1] = 1;
+    let table = HuffTable::new(bits, [0_u32; 256], false).expect("incomplete tables are valid JPEG");
+    let mut pump = MockPump::empty();
+    pump.set((1 << DECODE_CACHE_BITS) - 1, DECODE_CACHE_BITS);
+    let before = pump.validbits();
+    assert!(table.huff_decode(&mut pump).is_err());
+    assert_eq!(pump.validbits(), before);
   }
 }

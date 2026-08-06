@@ -636,6 +636,38 @@ mod tests {
   }
 
   #[test]
+  fn incomplete_huffman_table_rejects_an_unassigned_entropy_code() {
+    let jpeg = encoded_fixture();
+    let dht = marker_offset(&jpeg, Marker::DHT);
+    let dht_length = u16::from_be_bytes([jpeg[dht + 2], jpeg[dht + 3]]) as usize;
+    let dht_end = dht + 2 + dht_length;
+
+    // A one-symbol table is legal but incomplete: only the one-bit code `0`
+    // is assigned. Rebuild the DHT and then feed code `1`, followed only by
+    // synthetic lookahead padding, to exercise the decoder's slow path.
+    let mut incomplete = Vec::with_capacity(jpeg.len());
+    incomplete.extend_from_slice(&jpeg[..dht]);
+    incomplete.extend_from_slice(&[0xff, m(Marker::DHT), 0, 20, 0, 1]);
+    incomplete.extend_from_slice(&[0; 15]);
+    incomplete.push(0);
+    incomplete.extend_from_slice(&jpeg[dht_end..]);
+
+    let parsed = LjpegDecompressor::new(&incomplete).expect("incomplete Huffman tables are valid JPEG");
+    let entropy_offset = incomplete.len() - parsed.buffer.len();
+    incomplete.truncate(entropy_offset);
+    incomplete.push(0x80);
+
+    let decoder = LjpegDecompressor::new(&incomplete).expect("complete header parses");
+    let width = decoder.width();
+    let height = decoder.height();
+    let mut output = vec![0_u16; width * height];
+    let error = decoder
+      .decode(&mut output, 0, width, width, height, false)
+      .expect_err("unassigned Huffman prefix must not decode as a zero difference");
+    assert!(error.contains("unassigned code"), "unexpected decode error: {error}");
+  }
+
+  #[test]
   fn decompressor_template_borrows_the_shared_header() {
     let jpeg = encoded_fixture();
     let template = LjpegDecompressorTemplate::new(&jpeg).expect("fixture parses");
