@@ -8,12 +8,11 @@ resolver = "2"
 
 
 [profile.bench]
-debug = true
-lto = "fat"
+debug = 0
+lto = "thin"
 
 [profile.release]
 opt-level = 3
 overflow-checks = false
 debug = 0
-#lto = "fat"
-
+lto = "thin"
