@@ -463,7 +463,7 @@ pub fn decode_hasselblad(ljpeg: &LjpegDecompressor, out: &mut [u16], width: usiz
   }
   // Pixels are packed two at a time, not like LJPEG:
   // [p1_length_as_huffman][p2_length_as_huffman][p0_diff_with_length][p1_diff_with_length]|NEXT PIXELS
-  let mut pump = BitPumpMSB32::new(ljpeg.buffer);
+  let mut pump = BitPumpMSB32::new_checked(ljpeg.buffer);
   let htable = &ljpeg.dhts[ljpeg.sof.components[0].dc_tbl_num];
 
   for line in out.chunks_exact_mut(width) {
@@ -479,7 +479,11 @@ pub fn decode_hasselblad(ljpeg: &LjpegDecompressor, out: &mut [u16], width: usiz
     }
   }
 
-  Ok(())
+  if pump.consumed_padding() {
+    Err("ljpeg: truncated entropy data".to_string())
+  } else {
+    Ok(())
+  }
 }
 
 pub fn decode_leaf_strip(src: &[u8], out: &mut [u16], width: usize, height: usize, htable1: &HuffTable, htable2: &HuffTable, bpred: i32) -> Result<(), String> {

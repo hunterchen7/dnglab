@@ -80,20 +80,38 @@ impl<'a> BitPumpMSB<'a> {
 }
 
 #[derive(Debug, Clone)]
-pub struct BitPumpMSB32<'a> {
+pub struct BitPumpMSB32<'a, const CHECKED: bool = false> {
   buffer: Chunks<'a, u8>,
   pos: usize,
   bits: u64,
   nbits: u32,
+  remaining_real_bits: u32,
+  finished: bool,
+  consumed_padding: bool,
 }
 
-impl<'a> BitPumpMSB32<'a> {
+impl<'a> BitPumpMSB32<'a, false> {
   pub fn new(src: &'a [u8]) -> Self {
+    Self::new_inner(src)
+  }
+}
+
+impl<'a> BitPumpMSB32<'a, true> {
+  pub fn new_checked(src: &'a [u8]) -> Self {
+    Self::new_inner(src)
+  }
+}
+
+impl<'a, const CHECKED: bool> BitPumpMSB32<'a, CHECKED> {
+  fn new_inner(src: &'a [u8]) -> Self {
     Self {
       buffer: src.chunks(size_of::<u32>()),
       pos: 0,
       bits: 0,
       nbits: 0,
+      remaining_real_bits: 0,
+      finished: false,
+      consumed_padding: false,
     }
   }
 
@@ -116,13 +134,26 @@ impl<'a> BitPumpMSB32<'a> {
           .fold((0, 0), |(bits, bit_cnt), x| ((bits << 8) | *x as u32, bit_cnt + 8))
       }
     } else {
-      panic!("Can't refill bitpump, buffer exhausted");
+      if CHECKED {
+        if !self.finished {
+          self.remaining_real_bits = self.nbits;
+          self.finished = true;
+        }
+        (0, u32::BITS)
+      } else {
+        panic!("Can't refill bitpump, buffer exhausted");
+      }
     }
   }
 
   #[inline(always)]
   pub fn get_pos(&self) -> usize {
     self.pos - ((self.nbits >> 3) as usize)
+  }
+
+  #[inline(always)]
+  pub fn consumed_padding(&self) -> bool {
+    CHECKED && self.consumed_padding
   }
 }
 
@@ -257,7 +288,7 @@ impl<'a> BitPump for BitPumpMSB<'a> {
   }
 }
 
-impl<'a> BitPump for BitPumpMSB32<'a> {
+impl<'a, const CHECKED: bool> BitPump for BitPumpMSB32<'a, CHECKED> {
   #[inline(always)]
   fn peek_bits(&mut self, num: u32) -> u32 {
     if num > self.nbits {
@@ -272,6 +303,14 @@ impl<'a> BitPump for BitPumpMSB32<'a> {
   #[inline(always)]
   fn consume_bits(&mut self, num: u32) {
     self.nbits -= num;
+    if CHECKED && self.finished {
+      if let Some(remaining) = self.remaining_real_bits.checked_sub(num) {
+        self.remaining_real_bits = remaining;
+      } else {
+        self.remaining_real_bits = 0;
+        self.consumed_padding = true;
+      }
+    }
     self.bits &= (1 << self.nbits) - 1;
   }
 }

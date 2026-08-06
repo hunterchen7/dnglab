@@ -797,6 +797,33 @@ mod tests {
   }
 
   #[test]
+  fn hasselblad_decode_rejects_truncated_entropy_without_panicking() {
+    let mut jpeg = encoded_fixture_with_shape(8, 4, 1);
+    let sos = marker_offset(&jpeg, Marker::SOS);
+    let components = jpeg[sos + 4] as usize;
+    jpeg[sos + 5 + components * 2] = 8;
+    let complete = LjpegDecompressor::new(&jpeg).expect("predictor-8 header parses");
+    let entropy_offset = jpeg.len() - complete.buffer.len();
+    jpeg.truncate(entropy_offset);
+    jpeg.extend_from_slice(&[0; 128]);
+    let complete = LjpegDecompressor::new(&jpeg).expect("predictor-8 zero-difference fixture parses");
+    let mut complete_output = vec![0_u16; 8 * 4];
+    complete
+      .decode(&mut complete_output, 0, 8, 8, 4, false)
+      .expect("complete predictor-8 fixture decodes");
+    jpeg.truncate(entropy_offset);
+
+    let decoder = LjpegDecompressor::new(&jpeg).expect("truncated entropy does not truncate the header");
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+      let mut output = vec![0_u16; 8 * 4];
+      decoder.decode(&mut output, 0, 8, 8, 4, false)
+    }));
+    assert!(outcome.is_ok(), "predictor-8 entropy truncation panicked");
+    let error = outcome.expect("panic checked").expect_err("truncated predictor-8 entropy must fail");
+    assert!(error.contains("truncated entropy data"), "unexpected decode error: {error}");
+  }
+
+  #[test]
   fn invalid_sampling_geometry_returns_an_error() {
     let mut zero_sampling = encoded_fixture();
     let sof = marker_offset(&zero_sampling, Marker::SOF3);
