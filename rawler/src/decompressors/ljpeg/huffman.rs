@@ -180,10 +180,12 @@ impl HuffTable {
       let mut i = 0;
       loop {
         pump.set(i, DECODE_CACHE_BITS);
-        if let Ok((bits, decode)) = self.huff_decode_slow(&mut pump)
-          && pump.validbits() >= 0
-        {
-          self.decodecache[i as usize] = Some((bits, decode as i16));
+        let code = pump.peek_bits(self.nbits) as usize;
+        if self.hufftable[code].0 != 0 {
+          let (bits, decode) = self.huff_decode_slow(&mut pump).expect("assigned Huffman cache prefix");
+          if pump.validbits() >= 0 {
+            self.decodecache[i as usize] = Some((bits, decode as i16));
+          }
         }
         i += 1;
         if i >= 1 << DECODE_CACHE_BITS {
@@ -227,7 +229,7 @@ impl HuffTable {
     let code = pump.peek_bits(self.nbits) as usize;
     let (bits, len, shift) = self.hufftable[code];
     if bits == 0 {
-      return Err("huffman: unassigned code".to_string());
+      return Err(unassigned_code_error());
     }
     pump.consume_bits(bits as u32);
     Ok((bits, len, shift))
@@ -265,6 +267,12 @@ impl HuffTable {
   }
 }
 
+#[cold]
+#[inline(never)]
+fn unassigned_code_error() -> String {
+  "huffman: unassigned code".to_string()
+}
+
 impl fmt::Debug for HuffTable {
   fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
     if self.initialized {
@@ -278,6 +286,7 @@ impl fmt::Debug for HuffTable {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::pumps::BitPumpJPEG;
 
   #[test]
   fn oversubscribed_code_lengths_return_an_error() {
@@ -296,5 +305,17 @@ mod tests {
     let before = pump.validbits();
     assert!(table.huff_decode(&mut pump).is_err());
     assert_eq!(pump.validbits(), before);
+
+    for operation in ["decode", "length", "CRW length"] {
+      let mut pump = BitPumpJPEG::new(&[0x80, 0xff, 0xd9]);
+      let error = match operation {
+        "decode" => table.huff_decode(&mut pump).map(|_| ()),
+        "length" => table.huff_len(&mut pump).map(|_| ()),
+        "CRW length" => table.huff_get_bits(&mut pump).map(|_| ()),
+        _ => unreachable!(),
+      };
+      assert!(error.is_err(), "{operation} accepted an unassigned prefix");
+      assert!(!pump.consumed_padding(), "{operation} consumed synthetic padding before rejecting the prefix");
+    }
   }
 }
