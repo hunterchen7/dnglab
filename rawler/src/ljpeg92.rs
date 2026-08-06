@@ -563,29 +563,57 @@ impl<'a> LjpegCompressor<'a> {
     if !(1..=7).contains(&predictor) {
       return Err(CompressorError::Overflow(format!("Unsupported predictor: {}", predictor)));
     }
-    if image.len() < height * ((width + padding) * components) {
-      return Err(CompressorError::Overflow(
-        "Image input buffer is not large enough for given dimensions".to_string(),
-      ));
-    }
     if !(2..=16).contains(&bitdepth) {
       return Err(CompressorError::Overflow(format!(
         "Overflow for bit depth {}, only 2 >= bp <= 16 is supported",
         bitdepth
       )));
     }
-    if height > 65_535 {
+    if point_transform >= bitdepth {
       return Err(CompressorError::Overflow(format!(
-        "Overflow for height {}, only h <= 65.535 is supported",
+        "Point transform {} must be smaller than bit depth {}",
+        point_transform, bitdepth
+      )));
+    }
+    if height == 0 || height > 65_535 {
+      return Err(CompressorError::Overflow(format!(
+        "Invalid height {}, only 1 <= h <= 65,535 is supported",
         height
       )));
     }
-    if width > 65_535 {
+    if width == 0 || width > 65_535 {
       return Err(CompressorError::Overflow(format!(
-        "Overflow for width {}, only h <= 65.535 is supported",
+        "Invalid width {}, only 1 <= w <= 65,535 is supported",
         width
       )));
     }
+    if !(1..=4).contains(&components) {
+      return Err(CompressorError::Overflow(format!(
+        "Unsupported component count {}, only 1 through 4 are supported",
+        components
+      )));
+    }
+
+    let line_pixels = width
+      .checked_add(padding)
+      .ok_or_else(|| CompressorError::Overflow("Image row width and padding overflow usize".to_string()))?;
+    let line_samples = line_pixels
+      .checked_mul(components)
+      .ok_or_else(|| CompressorError::Overflow("Image row sample count overflows usize".to_string()))?;
+    let required_samples = height
+      .checked_mul(line_samples)
+      .ok_or_else(|| CompressorError::Overflow("Image input sample count overflows usize".to_string()))?;
+    let output_samples = width
+      .checked_mul(height)
+      .and_then(|pixels| pixels.checked_mul(components))
+      .ok_or_else(|| CompressorError::Overflow("Encoded image sample count overflows usize".to_string()))?;
+    if image.len() < required_samples {
+      return Err(CompressorError::Overflow(
+        "Image input buffer is not large enough for given dimensions".to_string(),
+      ));
+    }
+    debug_assert!(output_samples <= required_samples);
+
     Ok(Self {
       image,
       width,
@@ -1104,6 +1132,28 @@ mod tests {
     let result = LjpegCompressor::new(&input_image, w, h, c, 16, 1, 0, 0);
     assert!(result.is_err());
     Ok(())
+  }
+
+  #[test]
+  fn compressor_rejects_invalid_layout_before_encoding() {
+    let one_sample = [0_u16];
+
+    for (width, height, components, bitdepth, point_transform, padding) in [
+      (0, 1, 1, 16, 0, 0),
+      (1, 0, 1, 16, 0, 0),
+      (1, 1, 0, 16, 0, 0),
+      (1, 1, 5, 16, 0, 0),
+      (1, 1, 1, 16, 16, 0),
+      (1, 1, 1, 8, 8, 0),
+      (1, 1, 1, 16, 0, usize::MAX),
+      (1, 1, 4, 16, 0, usize::MAX / 2),
+      (1, 65_535, 1, 16, 0, usize::MAX / 65_535),
+    ] {
+      assert!(
+        LjpegCompressor::new(&one_sample, width, height, components, bitdepth, 1, point_transform, padding,).is_err(),
+        "accepted invalid layout: {width}x{height}, {components} components, bit depth {bitdepth}, point transform {point_transform}, padding {padding}",
+      );
+    }
   }
 
   #[test]
