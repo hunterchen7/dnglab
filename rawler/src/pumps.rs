@@ -132,10 +132,10 @@ pub struct BitPumpJPEG<'a> {
   pos: usize,
   bits: u64,
   nbits: u32,
-  /// Real entropy bits still buffered. This may become negative when a
-  /// decoder consumes the synthetic lookahead padding appended at EOF.
-  real_nbits: i64,
+  /// Real bits that remained when EOF or a marker was first observed.
+  remaining_real_bits: u32,
   finished: bool,
+  consumed_padding: bool,
 }
 
 impl<'a> BitPumpJPEG<'a> {
@@ -145,8 +145,9 @@ impl<'a> BitPumpJPEG<'a> {
       pos: 0,
       bits: 0,
       nbits: 0,
-      real_nbits: 0,
+      remaining_real_bits: 0,
       finished: false,
+      consumed_padding: false,
     }
   }
 
@@ -154,7 +155,13 @@ impl<'a> BitPumpJPEG<'a> {
   /// peeking into it for a fixed-width Huffman lookup.
   #[inline(always)]
   pub fn consumed_padding(&self) -> bool {
-    self.real_nbits < 0
+    self.consumed_padding
+  }
+
+  #[inline(always)]
+  fn finish(&mut self) {
+    self.remaining_real_bits = self.nbits;
+    self.finished = true;
   }
 }
 
@@ -284,14 +291,13 @@ impl<'a> BitPump for BitPumpJPEG<'a> {
         self.bits = (self.bits << 32) | inbits;
         self.pos += 4;
         self.nbits += 32;
-        self.real_nbits += 32;
       } else {
         // Read 32 bits the hard way
         let mut read_bytes = 0;
         while read_bytes < 4 && !self.finished {
           let (byte, is_real) = {
             if self.pos >= self.buffer.len() {
-              self.finished = true;
+              self.finish();
               (0, false)
             } else {
               let nextbyte = self.buffer[self.pos];
@@ -301,7 +307,7 @@ impl<'a> BitPump for BitPumpJPEG<'a> {
                 self.pos += 1; // Skip the extra byte used to mark 255
                 (nextbyte, true)
               } else {
-                self.finished = true;
+                self.finish();
                 (0, false)
               }
             }
@@ -309,7 +315,7 @@ impl<'a> BitPump for BitPumpJPEG<'a> {
           self.bits = (self.bits << 8) | (byte as u64);
           self.pos += 1;
           self.nbits += 8;
-          self.real_nbits += (is_real as i64) * 8;
+          debug_assert!(is_real || self.finished);
           read_bytes += 1;
         }
       }
@@ -327,7 +333,14 @@ impl<'a> BitPump for BitPumpJPEG<'a> {
   fn consume_bits(&mut self, num: u32) {
     debug_assert!(num <= self.nbits);
     self.nbits -= num;
-    self.real_nbits -= i64::from(num);
+    if self.finished {
+      if let Some(remaining) = self.remaining_real_bits.checked_sub(num) {
+        self.remaining_real_bits = remaining;
+      } else {
+        self.remaining_real_bits = 0;
+        self.consumed_padding = true;
+      }
+    }
     self.bits &= (1 << self.nbits) - 1;
   }
 }
