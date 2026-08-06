@@ -21,6 +21,12 @@ impl PPGDemosaic {
   pub fn new() -> Self {
     Self {}
   }
+
+  /// Whether this CFA has the fixed-radius dependencies required by regional
+  /// PPG demosaic.
+  pub fn supports_region(cfa: &CFA) -> bool {
+    is_parallel_bayer(cfa)
+  }
 }
 
 /// True only for the four 2x2 Bayer checkerboards for which each PPG pass
@@ -135,12 +141,12 @@ impl PPGDemosaic {
   ///
   /// # Panics
   ///
-  /// Panics for non-RGB CFA patterns, for a `roi` smaller than 6×6 (callers
-  /// must fall back to the monolithic path), and for an empty `region` or one
-  /// extending beyond `roi`.
+  /// Panics unless the CFA is a 2×2 Bayer checkerboard, for a `roi` smaller
+  /// than 6×6 (callers must fall back to the monolithic path), and for an empty
+  /// `region` or one extending beyond `roi`.
   pub fn demosaic_region(&self, pixels: &PixF32, cfa: &CFA, _colors: &PlaneColor, roi: Rect, region: Rect) -> RegionDemosaic {
-    if !cfa.is_rgb() {
-      panic!("CFA pattern '{}' is not a RGB pattern, can not demosaic with PPG", cfa);
+    if !Self::supports_region(cfa) {
+      panic!("CFA pattern '{}' does not support regional PPG demosaic", cfa);
     }
     assert!(roi.d.w >= 6 && roi.d.h >= 6, "region demosaic requires a roi of at least 6x6, got {:?}", roi.d);
     assert!(!region.is_empty(), "region demosaic requires a non-empty region");
@@ -451,16 +457,14 @@ fn interpolate_green_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset
   }
 }
 
-/// PPG Demosaic: Interpolate the remaining R/B channels in one pass.
+/// PPG Demosaic: Interpolate the remaining R/B channels.
 ///
 /// Fuses the former `interpolate_rb_at_green` and
-/// `interpolate_rb_at_non_green` traversals. Both stages read only original
-/// Bayer samples plus the green plane completed by `interpolate_green`:
-/// at-green writes touch the horizontal/vertical channels of green pixels,
-/// which the non-green stage never reads, and non-green writes touch the
-/// opposite color of non-green pixels, which the at-green stage never reads.
-/// Per-pixel arithmetic and operand order are unchanged, so output is
-/// bit-identical while one full-frame traversal disappears.
+/// `interpolate_rb_at_non_green` traversals only for a verified 2×2 Bayer
+/// checkerboard. On larger RGB mosaics such as X-Trans, a diagonal non-green
+/// sample can depend on an R/B value filled at a green pixel. Those mosaics
+/// retain two serial traversals so every at-green value is complete before the
+/// non-green pass begins.
 #[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn interpolate_rb(img: &mut RgbF32, shifted: &CFA) {
   let w = img.width;
@@ -471,12 +475,12 @@ fn interpolate_rb(img: &mut RgbF32, shifted: &CFA) {
     return;
   }
 
-  // This pass reads only the completed green plane and known CFA components;
-  // it writes missing R/B components at the current pixel. Those component
-  // locations are disjoint across tasks and from every concurrent read.
+  // The verified Bayer path reads only the completed green plane and known
+  // CFA components, then writes missing R/B components at disjoint locations.
+  // The irregular compatibility path below deliberately makes no such claim.
   let dataptr = img.data_mut_ptr();
 
-  let process_row = |row| {
+  let process_fused_row = |row| {
     for col in 3..col_end {
       if shifted.color_at(row, col) == CFA_COLOR_G {
         rb_at_green_kernel(&dataptr, shifted, row, col);
@@ -485,10 +489,28 @@ fn interpolate_rb(img: &mut RgbF32, shifted: &CFA) {
       }
     }
   };
-  if use_parallel_rows(shifted) {
-    (3..row_end).into_par_iter().for_each(process_row);
+
+  if is_parallel_bayer(shifted) {
+    if use_parallel_rows(shifted) {
+      (3..row_end).into_par_iter().for_each(process_fused_row);
+    } else {
+      (3..row_end).for_each(process_fused_row);
+    }
   } else {
-    (3..row_end).for_each(process_row);
+    for row in 3..row_end {
+      for col in 3..col_end {
+        if shifted.color_at(row, col) == CFA_COLOR_G {
+          rb_at_green_kernel(&dataptr, shifted, row, col);
+        }
+      }
+    }
+    for row in 3..row_end {
+      for col in 3..col_end {
+        if shifted.color_at(row, col) != CFA_COLOR_G {
+          rb_at_nongreen_kernel(&dataptr, shifted, row, col);
+        }
+      }
+    }
   }
 }
 
@@ -498,6 +520,7 @@ fn interpolate_rb(img: &mut RgbF32, shifted: &CFA) {
 /// region border/green passes over region ⊕ 1.
 #[cfg_attr(not(rawler_force_baseline), multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon")))]
 fn interpolate_rb_region(img: &mut RgbF32, shifted: &CFA, frame: Dim2, offset: Point, region: Rect) {
+  debug_assert!(is_parallel_bayer(shifted));
   // Frame-global interior classification: rows/cols in [3, frame - 3).
   let row_first = region.p.y.max(3);
   let row_last = (region.p.y + region.d.h).min(frame.h - 3);
@@ -647,9 +670,29 @@ mod tests {
       assert!(is_parallel_bayer(&CFA::new(pattern)));
     }
 
-    let mosaic = synthetic_mosaic(12, 12);
+    let mosaic = synthetic_mosaic(18, 18);
     let rgb = PPGDemosaic::new().demosaic(&mosaic, &xtrans, &PlaneColor::new("RGB"), mosaic.rect());
     assert!(rgb.pixels().iter().flatten().all(|value| value.is_finite()));
+    assert_eq!(
+      demosaic_hash(&rgb),
+      0xa7cd_a17a_8056_5d0c,
+      "X-Trans must retain the staged at-green then non-green traversal"
+    );
+    assert!(!PPGDemosaic::supports_region(&xtrans));
+  }
+
+  #[test]
+  #[should_panic(expected = "does not support regional PPG demosaic")]
+  fn irregular_rgb_mosaics_reject_fixed_halo_region_demosaic() {
+    let xtrans = CFA::new("GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG");
+    let mosaic = synthetic_mosaic(18, 18);
+    PPGDemosaic::new().demosaic_region(
+      &mosaic,
+      &xtrans,
+      &PlaneColor::new("RGB"),
+      mosaic.rect(),
+      Rect::new(Point::new(4, 4), Dim2::new(8, 8)),
+    );
   }
 
   fn assert_region_bit_identical(mosaic: &PixF32, cfa: &CFA, colors: &PlaneColor, roi: Rect, region: Rect, context: &str) {
