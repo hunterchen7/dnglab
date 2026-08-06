@@ -132,6 +132,9 @@ pub struct BitPumpJPEG<'a> {
   pos: usize,
   bits: u64,
   nbits: u32,
+  /// Real entropy bits still buffered. This may become negative when a
+  /// decoder consumes the synthetic lookahead padding appended at EOF.
+  real_nbits: i64,
   finished: bool,
 }
 
@@ -142,8 +145,16 @@ impl<'a> BitPumpJPEG<'a> {
       pos: 0,
       bits: 0,
       nbits: 0,
+      real_nbits: 0,
       finished: false,
     }
+  }
+
+  /// Whether the consumer needed synthetic padding rather than merely
+  /// peeking into it for a fixed-width Huffman lookup.
+  #[inline(always)]
+  pub fn consumed_padding(&self) -> bool {
+    self.real_nbits < 0
   }
 }
 
@@ -273,30 +284,32 @@ impl<'a> BitPump for BitPumpJPEG<'a> {
         self.bits = (self.bits << 32) | inbits;
         self.pos += 4;
         self.nbits += 32;
+        self.real_nbits += 32;
       } else {
         // Read 32 bits the hard way
         let mut read_bytes = 0;
         while read_bytes < 4 && !self.finished {
-          let byte = {
+          let (byte, is_real) = {
             if self.pos >= self.buffer.len() {
               self.finished = true;
-              0
+              (0, false)
             } else {
               let nextbyte = self.buffer[self.pos];
               if nextbyte != 0xff {
-                nextbyte
+                (nextbyte, true)
               } else if self.pos + 1 < self.buffer.len() && self.buffer[self.pos + 1] == 0x00 {
                 self.pos += 1; // Skip the extra byte used to mark 255
-                nextbyte
+                (nextbyte, true)
               } else {
                 self.finished = true;
-                0
+                (0, false)
               }
             }
           };
           self.bits = (self.bits << 8) | (byte as u64);
           self.pos += 1;
           self.nbits += 8;
+          self.real_nbits += (is_real as i64) * 8;
           read_bytes += 1;
         }
       }
@@ -314,6 +327,7 @@ impl<'a> BitPump for BitPumpJPEG<'a> {
   fn consume_bits(&mut self, num: u32) {
     debug_assert!(num <= self.nbits);
     self.nbits -= num;
+    self.real_nbits -= i64::from(num);
     self.bits &= (1 << self.nbits) - 1;
   }
 }
@@ -523,7 +537,17 @@ mod tests {
       let mut pump = BitPumpJPEG::new(bytes);
       let value = pump.get_bits((bytes.len() * 8) as u32);
       assert_eq!(value, if bytes.len() == 1 { 0 } else { 0x1200 });
+      assert!(pump.consumed_padding());
     }
+  }
+
+  #[test]
+  fn jpeg_pump_allows_unconsumed_zero_lookahead() {
+    let mut pump = BitPumpJPEG::new(&[0x12]);
+    assert_eq!(pump.get_bits(8), 0x12);
+    assert!(!pump.consumed_padding());
+    assert_eq!(pump.get_bits(1), 0);
+    assert!(pump.consumed_padding());
   }
 
   #[test]

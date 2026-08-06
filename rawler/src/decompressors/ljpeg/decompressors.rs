@@ -4,6 +4,15 @@ use crate::decompressors::LineIteratorMut;
 use crate::pumps::BitPumpJPEG;
 use crate::pumps::BitPumpMSB32;
 
+#[inline(always)]
+fn finish_jpeg_entropy(pump: &BitPumpJPEG<'_>) -> Result<(), String> {
+  if pump.consumed_padding() {
+    Err("ljpeg: truncated entropy data".to_string())
+  } else {
+    Ok(())
+  }
+}
+
 /// Decode the ljpeg stream to `out`.
 /// `x` is the start of output in `out`, usually 0.
 /// `stripwidth` is the count of pixels of a single output strip (may
@@ -93,7 +102,7 @@ pub fn decode_ljpeg(ljpeg: &LjpegDecompressor, out: &mut [u16], x: usize, stripw
     }
   }
 
-  Ok(())
+  finish_jpeg_entropy(&pump)
 }
 
 #[inline(always)]
@@ -224,7 +233,7 @@ pub(super) fn decode_sony_arw_scattered<'out>(
     }
   }
 
-  Ok(())
+  finish_jpeg_entropy(&pump)
 }
 
 fn set_yuv_420(out: &mut [u16], row: usize, col: usize, width: usize, y1: i32, y2: i32, y3: i32, y4: i32, cb: i32, cr: i32) {
@@ -323,7 +332,7 @@ pub fn decode_sony_ljpeg_420(ljpeg: &LjpegDecompressor, out: &mut [u16], width: 
     }
   }
 
-  Ok(())
+  finish_jpeg_entropy(&pump)
 }
 
 pub fn decode_ljpeg_420(ljpeg: &LjpegDecompressor, out: &mut [u16], width: usize, height: usize) -> Result<(), String> {
@@ -377,7 +386,7 @@ pub fn decode_ljpeg_420(ljpeg: &LjpegDecompressor, out: &mut [u16], width: usize
     }
   }
 
-  Ok(())
+  finish_jpeg_entropy(&pump)
 }
 
 fn set_yuv_422(out: &mut [u16], row: usize, col: usize, width: usize, y1: i32, y2: i32, cb: i32, cr: i32) {
@@ -440,7 +449,7 @@ pub fn decode_ljpeg_422(ljpeg: &LjpegDecompressor, out: &mut [u16], width: usize
     }
   }
 
-  Ok(())
+  finish_jpeg_entropy(&pump)
 }
 
 pub fn decode_hasselblad(ljpeg: &LjpegDecompressor, out: &mut [u16], width: usize) -> Result<(), String> {
@@ -496,7 +505,7 @@ pub fn decode_leaf_strip(src: &[u8], out: &mut [u16], width: usize, height: usiz
     }
   }
 
-  Ok(())
+  finish_jpeg_entropy(&pump)
 }
 
 #[cfg(test)]

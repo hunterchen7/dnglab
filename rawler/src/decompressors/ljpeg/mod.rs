@@ -192,23 +192,23 @@ pub struct LjpegDecompressor<'a> {
 /// identical header. Sony tiled ARW files repeat the full SOF/DHT/SOS header
 /// for every tile, so rebuilding the large Huffman decode cache per tile is
 /// pure overhead.
-pub(crate) struct LjpegDecompressorTemplate {
-  header: Vec<u8>,
+pub(crate) struct LjpegDecompressorTemplate<'header> {
+  header: &'header [u8],
   sof: Arc<SOFInfo>,
   predictor: usize,
   point_transform: usize,
   dhts: Arc<[HuffTable]>,
 }
 
-impl LjpegDecompressorTemplate {
-  pub(crate) fn new(src: &[u8]) -> Result<Self, String> {
+impl<'header> LjpegDecompressorTemplate<'header> {
+  pub(crate) fn new(src: &'header [u8]) -> Result<Self, String> {
     let decoder = LjpegDecompressor::new(src)?;
     let header_len = src
       .len()
       .checked_sub(decoder.buffer.len())
       .ok_or_else(|| "ljpeg: invalid entropy stream offset".to_string())?;
     Ok(Self {
-      header: src[..header_len].to_vec(),
+      header: &src[..header_len],
       sof: Arc::clone(&decoder.sof),
       predictor: decoder.predictor,
       point_transform: decoder.point_transform,
@@ -217,7 +217,7 @@ impl LjpegDecompressorTemplate {
   }
 
   pub(crate) fn for_source<'a>(&self, src: &'a [u8]) -> Result<LjpegDecompressor<'a>, String> {
-    if !src.starts_with(&self.header) {
+    if !src.starts_with(self.header) {
       return LjpegDecompressor::new(src);
     }
 
@@ -615,6 +615,31 @@ mod tests {
         assert!(outcome.expect("panic checked").is_err(), "truncated header prefix ending at byte {end} parsed");
       }
     }
+  }
+
+  #[test]
+  fn truncated_entropy_returns_an_error_instead_of_corrupt_pixels() {
+    let jpeg = encoded_fixture();
+    let complete = LjpegDecompressor::new(&jpeg).expect("complete fixture parses");
+    let entropy_offset = jpeg.len() - complete.buffer.len();
+    let width = complete.width();
+    let height = complete.height();
+
+    for end in entropy_offset..=(entropy_offset + 2).min(jpeg.len()) {
+      let decoder = LjpegDecompressor::new(&jpeg[..end]).expect("complete header parses");
+      let mut output = vec![0_u16; width * height];
+      let error = decoder
+        .decode(&mut output, 0, width, width, height, false)
+        .expect_err("truncated entropy must not decode successfully");
+      assert!(error.contains("truncated entropy data"), "unexpected decode error: {error}");
+    }
+  }
+
+  #[test]
+  fn decompressor_template_borrows_the_shared_header() {
+    let jpeg = encoded_fixture();
+    let template = LjpegDecompressorTemplate::new(&jpeg).expect("fixture parses");
+    assert_eq!(template.header.as_ptr(), jpeg.as_ptr());
   }
 
   #[test]

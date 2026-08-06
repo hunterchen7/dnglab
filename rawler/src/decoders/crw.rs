@@ -240,6 +240,10 @@ impl<'a> CrwDecoder<'a> {
       }
     }
 
+    if pump.consumed_padding() {
+      return Err(RawlerError::DecoderFailed("CRW: truncated entropy data".to_string()));
+    }
+
     if lowbits {
       let buffer = file.as_vec()?;
       // Add the uncompressed 2 low bits to the decoded 8 high bits
