@@ -22,6 +22,11 @@ clap = ["dep:clap"]
 #default = ["samplecheck"]
 inspector = []
 samplecheck = []
+# CI/benchmark-only switch that disables optional function multiversioning so
+# a separate build can exercise the architecture's release baseline (SSE2 on
+# x86-64, NEON on AArch64). Do not enable it in production dependency graphs:
+# Cargo features unify and this feature is deliberately subtractive.
+force-baseline = []
 
 [dependencies]
 backtrace = "0.3"

@@ -6,6 +6,7 @@
 /// Copyright (C) 2017 Uwe Müssel
 /// Copyright (C) 2017 Roman Lebedev
 /// Copyright (C) 2022 Daniel Vogelbacher
+#[cfg(not(feature = "force-baseline"))]
 use multiversion::multiversion;
 use rayon::prelude::*;
 use std::{fmt::Display, mem::size_of};
@@ -930,9 +931,12 @@ fn bit_diff(v1: i32, v2: i32) -> u32 {
 }
 
 /// Read a single code from bitstream and ajust gradient.
-/// We use bmi1 feature here because it provides LZCNT for
-/// leading zero count which is used here a lot.
-#[multiversion(targets("x86_64+avx+avx2+fma+bmi1+bmi2", "x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
+/// BMI2 accelerates the bit-pump's variable shifts. LZCNT accelerates the
+/// leading-zero count; it is a distinct x86 feature and is not implied by BMI1.
+#[cfg_attr(
+  not(feature = "force-baseline"),
+  multiversion(targets("x86_64+bmi2+lzcnt", "x86_64+bmi2", "x86_64+lzcnt", "x86+sse", "aarch64+neon"))
+)]
 fn read_code(pump: &mut BitPumpMSB, params: &Params, gradient: &mut Gradient, q_table: &QTable) -> i32 {
   let sample = fuji_zerobits(pump);
   let mut code: i32 = if (sample as usize) < params.max_bits - q_table.raw_bits - 1 {
